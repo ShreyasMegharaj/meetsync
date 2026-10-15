@@ -1,7 +1,7 @@
 import axios from "axios";
 
 const api = axios.create({
-  baseURL: import.meta.env.VITE_API_URL,
+  baseURL: import.meta.env.VITE_API_URL || "https://meetsync-7f0a.onrender.com/api",
   withCredentials: true,
   timeout: 60000, // 60s — handles Render free-tier cold starts (can take 30-50s)
 });

@@ -1,6 +1,17 @@
 const dotenv = require('dotenv');
 dotenv.config();
 
+// ── Validate required environment variables early ──────────────────────────
+const REQUIRED_ENV = ['MONGO_URI', 'JWT_SECRET'];
+const missing = REQUIRED_ENV.filter(k => !process.env[k]);
+if (missing.length > 0) {
+  console.error('❌ FATAL: Missing required environment variables:', missing.join(', '));
+  console.error('👉 If deploying on Render, set these in: Dashboard → Your Service → Environment → Add Environment Variable');
+  console.error('   MONGO_URI  = your MongoDB Atlas connection string');
+  console.error('   JWT_SECRET = a random secret string (e.g. openssl rand -base64 32)');
+  process.exit(1);
+}
+
 const express = require('express');
 const mongoose = require('mongoose');
 const cors = require('cors');
@@ -77,19 +88,15 @@ app.use('/api/messages', messageRoutes);
 app.use('/api/appointments', appointmentRoutes);
 app.use('/api/requests', requestRoutes);
 
-app.get('/', (req, res) => {
-  res.send('Meetsync API is running');
+app.get(['/', '/health', '/api/health'], (req, res) => {
+  res.status(200).json({ status: 'ok', message: 'Meetsync API is running' });
 });
 
 app.use((req, res) => {
   res.status(404).json({ message: 'Route not found' });
 });
 
-if (!process.env.MONGO_URI) {
-  console.error('❌ FATAL: MONGO_URI is missing from environment variables!');
-  console.error('Please configure MONGO_URI in your Render Dashboard -> Environment Variables.');
-  process.exit(1);
-}
+
 
 mongoose
   .connect(process.env.MONGO_URI)

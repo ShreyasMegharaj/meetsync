@@ -1,12 +1,10 @@
 const jwt = require('jsonwebtoken');
 
-// Stop server if JWT secret is missing
-if (!process.env.JWT_SECRET) {
-  console.error('FATAL: JWT_SECRET is not defined in .env');
-  process.exit(1);
-}
-
 const authMiddleware = (req, res, next) => {
+  if (!process.env.JWT_SECRET) {
+    console.error('FATAL: JWT_SECRET environment variable is not set!');
+    return res.status(500).json({ message: 'Server misconfiguration: JWT_SECRET is not set.' });
+  }
   try {
     const authHeader = req.headers.authorization;
 
@@ -19,7 +17,7 @@ const authMiddleware = (req, res, next) => {
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
 
     req.user = {
-      id: decoded.userId,
+      id: decoded.userId || decoded.id,
     };
 
     next();

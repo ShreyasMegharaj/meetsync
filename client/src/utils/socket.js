@@ -1,6 +1,6 @@
 import { io } from "socket.io-client";
 
-const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:5000";
+const API_BASE = import.meta.env.VITE_API_URL || "https://meetsync-7f0a.onrender.com/api";
 
 // Ensure we connect to the root of the server, not the `/api` subpath.
 const socketUrl = API_BASE.endsWith("/api")

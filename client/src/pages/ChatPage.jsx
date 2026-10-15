@@ -997,10 +997,24 @@ export default function MessagesPage() {
     // Send via HTTP POST (reliable — works even if socket is disconnected)
     // The server route broadcasts to the other user via socket automatically.
     try {
-      const res = await api.post('/messages', {
-        conversation_id: activeConvo,
-        message_text: text,
-      });
+      let res;
+      try {
+        res = await api.post('/messages', {
+          conversation_id: activeConvo,
+          message_text: text,
+        });
+      } catch (firstErr) {
+        // If it was a network/cold-start error or 5xx, retry once after 1.5s
+        if (!firstErr.response || firstErr.response.status >= 500) {
+          await new Promise(r => setTimeout(r, 1500));
+          res = await api.post('/messages', {
+            conversation_id: activeConvo,
+            message_text: text,
+          });
+        } else {
+          throw firstErr;
+        }
+      }
       // Replace optimistic message with the real server response
       const serverMsg = res.data;
       const realId = serverMsg._id ? serverMsg._id.toString() : optimisticId;
@@ -1099,11 +1113,25 @@ export default function MessagesPage() {
     setPendingImage(null);
 
     try {
-      const res = await api.post('/messages', {
-        conversation_id: activeConvo,
-        message_type: 'image',
-        image_url: pendingImage.dataUrl,
-      });
+      let res;
+      try {
+        res = await api.post('/messages', {
+          conversation_id: activeConvo,
+          message_type: 'image',
+          image_url: pendingImage.dataUrl,
+        });
+      } catch (firstErr) {
+        if (!firstErr.response || firstErr.response.status >= 500) {
+          await new Promise(r => setTimeout(r, 1500));
+          res = await api.post('/messages', {
+            conversation_id: activeConvo,
+            message_type: 'image',
+            image_url: pendingImage.dataUrl,
+          });
+        } else {
+          throw firstErr;
+        }
+      }
       const serverMsg = res.data;
       const realId = serverMsg._id ? serverMsg._id.toString() : optimisticId;
       setLocalMessages(prev => {
