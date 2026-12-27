@@ -25,6 +25,16 @@ const appointmentSchema = new mongoose.Schema(
       type: Date,
       required: true
     },
+    title: {
+      type: String,
+      trim: true,
+      maxlength: 120,
+    },
+    duration: {
+      type: String,
+      enum: ['15 minutes', '30 minutes', '45 minutes', '60 minutes'],
+      default: '30 minutes',
+    },
 
     note: {
       type: String,

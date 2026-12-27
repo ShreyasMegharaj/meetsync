@@ -3,6 +3,7 @@ const mongoose = require('mongoose');
 const Request = require('../models/Request');
 const Conversation = require('../models/conversation');
 const authMiddleware = require('../middleware/authMiddleware');
+const { emitToUsers } = require('../utils/socketRooms');
 
 const router = express.Router();
 
@@ -101,11 +102,7 @@ router.post('/send', authMiddleware, async (req, res) => {
 
     await newRequest.populate('from_user', 'name username profile_picture');
 
-    const io = req.app.get('io');
-    if (io) {
-      // Emit to a specific user's room if they joined one, else broadcast
-      io.to(to_user).emit('new_request', newRequest);
-    }
+    emitToUsers(req.app.get('io'), [to_user], 'new_request', newRequest);
 
     res.status(201).json(newRequest);
   } catch (error) {
@@ -138,10 +135,7 @@ router.put('/:id/accept', authMiddleware, async (req, res) => {
 
     await request.populate('from_user to_user', 'name username profile_picture');
 
-    const io = req.app.get('io');
-    if (io) {
-      io.to(request.from_user._id.toString()).emit('request_accepted', { request, conversation: newConversation });
-    }
+    emitToUsers(req.app.get('io'), [request.from_user._id], 'request_accepted', { request, conversation: newConversation });
 
     res.json({ message: "Request accepted", conversationId: newConversation._id });
   } catch (error) {
@@ -165,10 +159,7 @@ router.put('/:id/reject', authMiddleware, async (req, res) => {
     request.status = 'rejected';
     await request.save();
     
-    const io = req.app.get('io');
-    if (io) {
-      io.to(request.from_user.toString()).emit('request_rejected', { requestId });
-    }
+    emitToUsers(req.app.get('io'), [request.from_user], 'request_rejected', { requestId });
 
     res.json({ message: "Request rejected" });
   } catch (error) {

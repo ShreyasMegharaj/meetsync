@@ -228,6 +228,8 @@ const AppointmentCard = ({ appointment, currentUserId, delay }) => {
           <StatusBadge status={appointment.status} />
         </div>
 
+        {appointment.title && <p className="mb-3 text-sm font-semibold text-white/85">{appointment.title}</p>}
+
         {/* Details */}
         <div className="flex flex-wrap gap-4 text-[13px] text-white/50 mb-3">
           <span className="flex items-center gap-1.5">
@@ -238,6 +240,7 @@ const AppointmentCard = ({ appointment, currentUserId, delay }) => {
             {icons.clock}
             {timeStr}
           </span>
+          <span>{appointment.duration || '30 minutes'}</span>
         </div>
 
         {/* Note */}

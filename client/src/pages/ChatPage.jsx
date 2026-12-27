@@ -1,26 +1,36 @@
-import React, { useState, useEffect, useRef, useCallback } from "react";
-import { motion, AnimatePresence, useMotionValue, useSpring } from "framer-motion";
+import React, { useState, useEffect, useRef, useCallback, useLayoutEffect } from "react";
+import { motion, AnimatePresence } from "framer-motion";
 import { Link, useParams, useNavigate } from "react-router-dom";
-import EmojiPicker from "emoji-picker-react";
 import api from "../utils/api";
 import NotificationBell from "../components/NotificationBell";
 import ThemeToggle from "../components/ThemeToggle";
 import { useTheme } from "../context/ThemeContext";
+import { useAuth } from "../context/AuthContext";
 import socket from "../utils/socket";
 
-const DEFAULT_AVATAR = null; // will fall back to initials
+const EmojiPicker = React.lazy(() => import("emoji-picker-react"));
+const EMPTY_MESSAGES = [];
+const senderId = (message) => String(message.sender_id?._id || message.sender_id?.id || message.sender_id || "");
+const messageKey = (message) => message.client_message_id
+  ? `${senderId(message)}:${message.client_message_id}`
+  : message.id;
 
-/* ─────────────────────────────────────────────────────────────
-   MODULE-LEVEL CACHE — survives React unmount/remount so
-   navigating away and back is instant, no extra API calls.
-   ───────────────────────────────────────────────────────────── */
-const _cachedConversations = { list: null };   // null = never fetched
-const _cachedMessages = {};                     // { [convoId]: Message[] }
-const _cacheTimestamp = {};                     // { [convoId]: timestamp ms }
-const CACHE_TTL_MS = 30_000;                    // 30 seconds — only refetch if stale
-
-/* ─── helpers ─── */
-const rand = (a, b) => Math.random() * (b - a) + a;
+function mergeMessages(current, incoming) {
+  const merged = new Map(current.map(message => [messageKey(message), message]));
+  for (const message of incoming) {
+    const key = messageKey(message);
+    const previous = merged.get(key);
+    if (previous?._id && !message._id) continue;
+    if (previous?.appointment?.updatedAt > message.appointment?.updatedAt) {
+      merged.set(key, { ...message, appointment: previous.appointment });
+    } else if (!previous?._id || previous.appointment || !message._id) {
+      merged.set(key, message);
+    }
+  }
+  return [...merged.values()].sort((a, b) =>
+    a.createdAt.localeCompare(b.createdAt) || String(a.id).localeCompare(String(b.id))
+  );
+}
 
 /* ═══════════════════════════════════════════════════════════════
    BACKGROUND
@@ -33,28 +43,6 @@ const Background = () => (
     <div className="absolute inset-0" style={{ background: "radial-gradient(ellipse at 50% 50%, rgba(236,72,153,0.03) 0%, transparent 50%)" }} />
   </div>
 );
-
-/* ─── Magnetic Cursor (glow only — default OS cursor is always visible) ─── */
-const MagneticCursor = () => {
-  const mx = useMotionValue(-400);
-  const my = useMotionValue(-400);
-  const slowX = useSpring(mx, { stiffness: 20, damping: 25, mass: 1.8 });
-  const slowY = useSpring(my, { stiffness: 20, damping: 25, mass: 1.8 });
-  const [isPointer, setIsPointer] = useState(false);
-  useEffect(() => {
-    // Only render on fine-pointer (mouse/trackpad) devices
-    const mq = window.matchMedia("(pointer: fine)");
-    setIsPointer(mq.matches);
-    const move = (e) => { mx.set(e.clientX); my.set(e.clientY); };
-    window.addEventListener("mousemove", move);
-    return () => window.removeEventListener("mousemove", move);
-  }, [mx, my]);
-  if (!isPointer) return null;
-  return (
-    <motion.div className="fixed rounded-full pointer-events-none"
-      style={{ x: slowX, y: slowY, width: 350, height: 350, marginLeft: -175, marginTop: -175, background: "radial-gradient(circle,rgba(139,92,246,0.06),rgba(59,130,246,0.04),rgba(236,72,153,0.02),transparent 70%)", filter: "blur(50px)", zIndex: 9997 }} />
-  );
-};
 
 /* ─── Glass Style ─── */
 const glassStyle = {
@@ -169,7 +157,7 @@ const Sidebar = ({ active, isOpen, onClose, currentUsername }) => {
 };
 
 /* ─── Conversation List Item ─── */
-const ConversationItem = ({ convo, isActive, onClick, index }) => {
+const ConversationItem = ({ convo, isActive, onClick, index, unread }) => {
   const colors = [
     "rgba(139,92,246,0.35)", "rgba(59,130,246,0.35)", "rgba(236,72,153,0.35)",
     "rgba(6,182,212,0.35)", "rgba(129,140,248,0.35)", "rgba(217,70,239,0.35)", "rgba(52,211,153,0.35)",
@@ -194,32 +182,21 @@ const ConversationItem = ({ convo, isActive, onClick, index }) => {
           style={{ background: `linear-gradient(135deg, ${colors[index % colors.length]}, ${colors[(index + 2) % colors.length]})`, border: "1px solid rgba(var(--theme-white),0.1)" }}>
           {convo.avatar}
         </div>
-        {convo.online && (
-          <motion.div className="absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full"
-            style={{ background: "rgba(52,211,153,0.9)", border: "2px solid rgba(10,6,24,0.9)", boxShadow: "0 0 8px rgba(52,211,153,0.4)" }}
-            animate={{ scale: [1, 1.2, 1] }} transition={{ duration: 0.2,  }} />
-        )}
       </div>
       <div className="flex-1 min-w-0">
         <div className="flex items-center justify-between">
           <p className={`text-sm font-semibold truncate ${isActive ? "text-white/90" : "text-white/60 group-hover:text-white/80"} transition-colors duration-200`}>{convo.name}</p>
           <span className="text-[10px] text-white/20 shrink-0 ml-2">{convo.time}</span>
         </div>
-        <p className="text-[12px] text-white/25 truncate mt-0.5">{convo.lastMessage}</p>
+        <p className="text-[12px] text-white/25 truncate mt-0.5">{convo.lastMessage || "Tap to view conversation"}</p>
       </div>
-      {convo.unread > 0 && (
-        <motion.div className="shrink-0 flex items-center justify-center h-5 min-w-[20px] rounded-full px-1.5 text-[10px] font-bold text-white/90"
-          style={{ background: "linear-gradient(135deg, rgba(139,92,246,0.7), rgba(59,130,246,0.6))", boxShadow: "0 0 12px rgba(139,92,246,0.3)" }}
-          animate={{ scale: [1, 1.1, 1] }} transition={{ duration: 0.2,  }}>
-          {convo.unread}
-        </motion.div>
-      )}
+      {unread > 0 && <span className="rounded-full bg-violet-600 px-1.5 text-xs text-white" aria-label={`${unread} unread`}>{unread}</span>}
     </motion.div>
   );
 };
 
 /* ─── Chat Bubble ─── */
-const ChatBubble = ({ message, index, isLightTheme }) => {
+const ChatBubble = React.memo(function ChatBubble({ message, isLightTheme }) {
   const isMe = message.sender === "me";
   const isImage = message.message_type === "image";
 
@@ -237,14 +214,10 @@ const ChatBubble = ({ message, index, isLightTheme }) => {
     }
     return isMe ? {
       background: "linear-gradient(135deg, rgba(139,92,246,0.55), rgba(59,130,246,0.45))",
-      backdropFilter: "blur(24px) saturate(180%)",
-      WebkitBackdropFilter: "blur(24px) saturate(180%)",
       border: "1px solid rgba(255,255,255,0.25)",
       boxShadow: "0 8px 32px rgba(0,0,0,0.1), inset 0 1px 0 rgba(255,255,255,0.3)",
     } : {
       background: "linear-gradient(165deg, rgba(255,255,255,0.12), rgba(255,255,255,0.06))",
-      backdropFilter: "blur(24px) saturate(180%)",
-      WebkitBackdropFilter: "blur(24px) saturate(180%)",
       border: "1px solid rgba(255,255,255,0.15)",
       boxShadow: "0 8px 32px rgba(0,0,0,0.1), inset 0 1px 0 rgba(255,255,255,0.1)",
     };
@@ -265,12 +238,7 @@ const ChatBubble = ({ message, index, isLightTheme }) => {
   };
 
   return (
-    <motion.div
-      className={`flex ${isMe ? "justify-end" : "justify-start"} mb-3`}
-      initial={{ opacity: 0, y: 20, scale: 0.95 }}
-      animate={{ opacity: 1, y: 0, scale: 1 }}
-      transition={{ delay: Math.min(index * 0.03, 0.5), duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-    >
+    <div className={`flex ${isMe ? "justify-end" : "justify-start"} mb-3`}>
       <div className={`chat-bubble relative max-w-[70%] ${isImage ? 'p-1.5' : 'px-4 py-2.5'} rounded-3xl ${isMe ? "rounded-br-sm" : "rounded-bl-sm"}`}
         style={getBubbleStyle()}>
         {isImage && message.image_url ? (
@@ -288,10 +256,14 @@ const ChatBubble = ({ message, index, isLightTheme }) => {
           </p>
         )}
         <p className={`text-[10px] mt-1 font-medium ${isImage ? 'px-2 pb-1' : ''} ${isMe ? "text-right" : ""}`} style={{ color: getTimeColor() }}>{message.time}</p>
+        {message.delivery === 'sending' && <p className="text-[10px] text-right opacity-70">Sending…</p>}
+        {message.delivery === 'failed' && (
+          <button type="button" onClick={message.retry} className="text-xs underline">Send failed · Retry</button>
+        )}
       </div>
-    </motion.div>
+    </div>
   );
-};
+});
 
 /* ─── Appointment Card ─── */
 const statusColors = {
@@ -424,7 +396,7 @@ const inputStyle = {
   color: "rgba(var(--theme-white),0.8)",
 };
 
-const AppointmentModal = ({ isOpen, onClose, onSubmit, isLoading }) => {
+const AppointmentModal = ({ isOpen, onClose, onSubmit, isLoading, error }) => {
   const [title, setTitle] = useState("");
   const [date, setDate] = useState("");
   const [time, setTime] = useState("");
@@ -433,7 +405,7 @@ const AppointmentModal = ({ isOpen, onClose, onSubmit, isLoading }) => {
 
   const handleSubmit = () => {
     if (!title.trim() || !date || !time) return;
-    onSubmit({ title: title.trim(), date, time, duration, note: note.trim() });
+    onSubmit({ title: title.trim(), scheduledFor: new Date(`${date}T${time}`).toISOString(), duration, note: note.trim() });
   };
 
   const resetForm = () => { setTitle(""); setDate(""); setTime(""); setDuration(DURATION_OPTIONS[1]); setNote(""); };
@@ -531,7 +503,8 @@ const AppointmentModal = ({ isOpen, onClose, onSubmit, isLoading }) => {
                     whileHover={{ scale: 1.02 }} whileTap={{ scale: 0.98 }}>
                     Cancel
                   </motion.button>
-                  <motion.button onClick={handleSubmit} disabled={isLoading || !title.trim() || !date || !time}
+                  {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
+              <motion.button onClick={handleSubmit} disabled={isLoading || !title.trim() || !date || !time}
                     className="flex-1 rounded-xl py-2.5 text-[13px] font-semibold text-white/90 transition-all duration-200 disabled:opacity-40 disabled:cursor-not-allowed"
                     style={{ background: "linear-gradient(135deg, rgba(139,92,246,0.5), rgba(59,130,246,0.4))", border: "1px solid rgba(139,92,246,0.3)", boxShadow: "0 0 25px rgba(139,92,246,0.15)" }}
                     whileHover={{ scale: 1.02, boxShadow: "0 0 35px rgba(139,92,246,0.25)" }}
@@ -555,8 +528,7 @@ const AppointmentModal = ({ isOpen, onClose, onSubmit, isLoading }) => {
    MESSAGES PAGE
    ═══════════════════════════════════════════════════════════════ */
 export default function MessagesPage() {
-  const storedUser = localStorage.getItem("user");
-  const user = storedUser ? JSON.parse(storedUser) : null;
+  const { user, logout, unreadConversations, markConversationRead } = useAuth();
   const { theme } = useTheme();
   const isLightTheme = theme === 'light';
 
@@ -572,72 +544,43 @@ export default function MessagesPage() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [conversations, setConversations] = useState([]);
   const [conversationsLoading, setConversationsLoading] = useState(true);
-  const [activeConvo, setActiveConvo] = useState(conversationId || null);
-  const activeConvoRef = useRef(activeConvo);
+  const [conversationsError, setConversationsError] = useState(false);
+  const activeConvo = conversationId || null;
   const [localMessages, setLocalMessages] = useState({});
-  const [messagesLoading, setMessagesLoading] = useState(false);
+  const [historyStatus, setHistoryStatus] = useState(null);
+  const [historyRetry, setHistoryRetry] = useState(0);
   const [messageInput, setMessageInput] = useState("");
+  const draftRef = useRef("");
   const [searchQuery, setSearchQuery] = useState("");
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const emojiPickerRef = useRef(null);
   const imageInputRef = useRef(null);
   const [pendingImage, setPendingImage] = useState(null); // { dataUrl, file }
-  const [imageSending, setImageSending] = useState(false);
+  const pendingImageRef = useRef(null);
   
   const [showAppointmentModal, setShowAppointmentModal] = useState(false);
   const [appointmentLoading, setAppointmentLoading] = useState(false);
-  const messagesEndRef = useRef(null);
-
-  // Keep ref in sync so socket handlers always read the latest value
-  useEffect(() => { activeConvoRef.current = activeConvo; }, [activeConvo]);
+  const [appointmentError, setAppointmentError] = useState("");
+  const messageListRef = useRef(null);
+  const shouldScroll = useRef(true);
 
   const activeConversation = conversations.find((c) => c.id === activeConvo);
-  const currentMessages = localMessages[activeConvo] || [];
+  const currentMessages = localMessages[activeConvo] || EMPTY_MESSAGES;
 
   const filteredConversations = conversations.filter((c) =>
     c.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
     c.lastMessage?.toLowerCase().includes(searchQuery.toLowerCase())
   );
 
-  // Scroll to bottom when messages update
-  useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [currentMessages]);
+  useLayoutEffect(() => {
+    shouldScroll.current = true;
+  }, [activeConvo]);
 
-  // Authenticate socket on mount + re-join rooms on reconnect + visibility reconnect
-  useEffect(() => {
-    // Ensure connection
-    if (!socket.connected) socket.connect();
-
-    if (currentUserId && currentUserId !== "me") {
-      socket.emit('authenticate', currentUserId);
-    }
-
-    const handleReconnect = () => {
-      if (currentUserId && currentUserId !== "me") {
-        socket.emit('authenticate', currentUserId);
-      }
-      if (activeConvo) {
-        socket.emit('joinConversation', activeConvo);
-      }
-    };
-
-    // Reconnect when tab becomes visible again (phone switching apps etc.)
-    const handleVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        if (!socket.connected) socket.connect();
-        handleReconnect();
-      }
-    };
-
-    socket.on('connect', handleReconnect);
-    document.addEventListener('visibilitychange', handleVisibility);
-
-    return () => {
-      socket.off('connect', handleReconnect);
-      document.removeEventListener('visibilitychange', handleVisibility);
-    };
-  }, [currentUserId, activeConvo]);
+  const lastMessageKey = currentMessages.length ? messageKey(currentMessages.at(-1)) : null;
+  useLayoutEffect(() => {
+    const list = messageListRef.current;
+    if (list && shouldScroll.current) list.scrollTop = list.scrollHeight;
+  }, [activeConvo, lastMessageKey]);
 
   // Close emoji picker when clicking outside
   useEffect(() => {
@@ -650,70 +593,58 @@ export default function MessagesPage() {
     return () => document.removeEventListener('mousedown', handler);
   }, []);
 
-  // Load Conversations on Mount — use module cache so remounting is instant,
-  // but ALWAYS do a background refresh so new conversations appear.
-  useEffect(() => {
-    const mapConvo = (convo) => {
-      const name = convo.otherUser?.name || convo.otherUser?.username || "Unknown";
-      const init = name.split(" ").map(w => w[0]).join("").toUpperCase().slice(0, 2);
-      return {
-        id: convo._id,
-        name: name,
-        avatar: convo.otherUser?.profile_picture ? (
-          <img src={convo.otherUser.profile_picture} alt={name} className="w-full h-full object-cover rounded-full" onError={(e) => { e.target.style.display = 'none'; }} />
-        ) : init,
-        time: new Date(convo.last_message_at).toLocaleDateString() === new Date().toLocaleDateString()
-          ? new Date(convo.last_message_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-          : new Date(convo.last_message_at).toLocaleDateString(),
-        lastMessage: "Tap to view conversation",
-        online: true,
-        unread: 0
-      };
-    };
-
-    const loadConversations = async () => {
-      // If we have a cached list, restore it immediately — no spinner
-      if (_cachedConversations.list) {
-        setConversations(_cachedConversations.list);
-        setConversationsLoading(false);
-        // Still auto-select first if none in URL (desktop only)
-        if (!conversationId && _cachedConversations.list.length > 0 && window.innerWidth >= 768) {
-          const first = _cachedConversations.list[0];
-          setActiveConvo(first.id);
-          navigate(`/chat/${first.id}`, { replace: true });
-        }
-        // Fall through to always do a background refresh
-      } else {
-        setConversationsLoading(true);
-      }
-
-      try {
-        const res = await api.get('/conversations');
-        const safeList = Array.isArray(res.data) ? res.data.map(mapConvo) : [];
-        _cachedConversations.list = safeList;
-        setConversations(safeList);
-
-        // Auto select first if no conversation selected yet
-        if (!conversationId && !activeConvoRef.current && safeList.length > 0) {
-          if (window.innerWidth >= 768) {
-            setActiveConvo(safeList[0].id);
-            navigate(`/chat/${safeList[0].id}`, { replace: true });
-          }
-        }
-      } catch (_err) {
-        // handled by api interceptor
-      } finally {
-        setConversationsLoading(false);
-      }
-    };
-    loadConversations();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const loadConversations = useCallback(async (signal) => {
+    try {
+      const { data } = await api.get('/conversations', { signal });
+      if (signal?.aborted) return;
+      setConversations(previous => data.map(convo => {
+        const name = convo.otherUser?.name || convo.otherUser?.username || "Unknown";
+        const initials = name.split(" ").map(word => word[0]).join("").toUpperCase().slice(0, 2);
+        const existing = previous.find(item => item.id === convo._id);
+        const activity = new Date(convo.last_message_at);
+        return {
+          id: convo._id,
+          name,
+          avatar: convo.otherUser?.profile_picture ? (
+            <img src={convo.otherUser.profile_picture} alt={name} className="w-full h-full object-cover rounded-full" onError={(event) => { event.target.style.display = 'none'; }} />
+          ) : initials,
+          time: existing?.lastMessage ? existing.time : activity.toLocaleDateString() === new Date().toLocaleDateString()
+            ? activity.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+            : activity.toLocaleDateString(),
+          lastMessage: existing?.lastMessage,
+          lastPreviewAt: existing?.lastPreviewAt,
+        };
+      }));
+      setConversationsError(false);
+    } catch {
+      if (!signal?.aborted) setConversationsError(true);
+    } finally {
+      if (!signal?.aborted) setConversationsLoading(false);
+    }
   }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const refresh = () => loadConversations(controller.signal);
+    refresh();
+    socket.on('connect', refresh);
+    socket.on('request_accepted', refresh);
+    return () => {
+      controller.abort();
+      socket.off('connect', refresh);
+      socket.off('request_accepted', refresh);
+    };
+  }, [loadConversations]);
+
+  useEffect(() => {
+    if (!activeConvo && !conversationsLoading && conversations.length && window.innerWidth >= 768) {
+      navigate('/chat/' + conversations[0].id, { replace: true });
+    }
+  }, [activeConvo, conversations, conversationsLoading, navigate]);
 
   // Utility — maps a raw API message object to the local display shape
   const mapMessage = useCallback((msg) => {
-    const senderIdStr = msg.sender_id ? (msg.sender_id._id || msg.sender_id).toString() : null;
-    const isMe = senderIdStr === String(currentUserId);
+    const isMe = senderId(msg) === String(currentUserId);
     let appointmentData = undefined;
     if (msg.appointment_id) {
       const apt = msg.appointment_id;
@@ -721,16 +652,16 @@ export default function MessagesPage() {
       appointmentData = {
         ...apt,
         id: apt._id,
-        title: apt.note || 'Meeting Request',
+        title: apt.title || 'Meeting Request',
         date: scheduledDate ? scheduledDate.toLocaleDateString() : 'TBD',
         time: scheduledDate ? scheduledDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'TBD',
-        duration: '30 minutes',
+        duration: apt.duration || '30 minutes',
         host_id: apt.host_id?._id || apt.host_id,
       };
     }
     return {
       ...msg,
-      id: msg._id || String(Math.random()),
+      id: msg._id || msg.client_message_id,
       sender: isMe ? "me" : "other",
       text: msg.message_text,
       message_type: msg.message_type || 'text',
@@ -740,324 +671,158 @@ export default function MessagesPage() {
     };
   }, [currentUserId]);
 
-  // Load Messages & Join Socket Room
-  useEffect(() => {
-    if (!activeConvo) return;
-    socket.emit("joinConversation", activeConvo);
-
-    // Switch URL silently
-    if (conversationId !== activeConvo) {
-      navigate(`/chat/${activeConvo}`, { replace: true });
-    }
-
-    // If cached, show instantly for zero loading time
-    if (_cachedMessages[activeConvo]) {
-      setLocalMessages(prev => ({
-        ...prev,
-        [activeConvo]: _cachedMessages[activeConvo],
-      }));
-      // Only do a background refresh if cache is stale (older than 30s)
-      const cacheAge = Date.now() - (_cacheTimestamp[activeConvo] || 0);
-      if (cacheAge > CACHE_TTL_MS) {
-        const bgRefresh = async () => {
-          try {
-            const res = await api.get(`/messages/${activeConvo}`);
-            const mappedMsgs = (res.data || []).map(mapMessage);
-            const safeList = Array.isArray(mappedMsgs) ? mappedMsgs : [];
-            _cachedMessages[activeConvo] = safeList;
-            _cacheTimestamp[activeConvo] = Date.now();
-            setLocalMessages(prev => ({ ...prev, [activeConvo]: safeList }));
-          } catch (_err) { /* silent */ }
-        };
-        bgRefresh();
-      }
-      return;
-    }
-
-    // No cache — show loading spinner and fetch
-    setMessagesLoading(true);
-    const loadMessages = async () => {
-      try {
-        const res = await api.get(`/messages/${activeConvo}`);
-        const mappedMsgs = (res.data || []).map(mapMessage);
-        const safeList = Array.isArray(mappedMsgs) ? mappedMsgs : [];
-        _cachedMessages[activeConvo] = safeList;
-        _cacheTimestamp[activeConvo] = Date.now();
-        setLocalMessages(prev => ({ ...prev, [activeConvo]: safeList }));
-      } catch (_err) {
-        // handled by api interceptor
-      } finally {
-        setMessagesLoading(false);
-      }
-    };
-    loadMessages();
-  }, [activeConvo, conversationId, currentUserId, navigate, mapMessage]);
-
-  // ── Re-fetch messages on socket reconnect (miss-proof: only re-fetches what's stale) ──
-  useEffect(() => {
-    const handleReconnectRefetch = async () => {
-      const convoId = activeConvoRef.current;
-      if (!convoId) return;
-      try {
-        const res = await api.get(`/messages/${convoId}`);
-        const mappedMsgs = (res.data || []).map(mapMessage);
-        const safeList = Array.isArray(mappedMsgs) ? mappedMsgs : [];
-        _cachedMessages[convoId] = safeList; // update cache too
-        setLocalMessages(prev => ({ ...prev, [convoId]: safeList }));
-      } catch (_) {}
-    };
-
-    socket.on('connect', handleReconnectRefetch);
-    return () => socket.off('connect', handleReconnectRefetch);
-  }, [mapMessage]);
-
-  // Handle incoming live socket messages
-  // Server broadcasts to ALL sockets in the room, so we MUST filter our own messages
-  useEffect(() => {
-    const handleReceive = (msg) => {
-      // Normalize sender ID — handle both populated objects and raw strings
-      const senderIdRaw = msg.sender_id;
-      const senderIdStr = senderIdRaw
-        ? (typeof senderIdRaw === 'object' ? (senderIdRaw._id || senderIdRaw.id || senderIdRaw).toString() : senderIdRaw.toString())
-        : null;
-
-      // Skip own messages — we already have them from optimistic UI + HTTP response.
-      // Compare against all known user ID fields to be safe.
-      const myId = String(currentUserId);
-      if (myId !== 'me' && senderIdStr && senderIdStr === myId) return;
-
-      const msgId = msg._id ? msg._id.toString() : null;
-      // If we can't identify the message, skip to avoid duplicates
-      if (!msgId) return;
-
-      // Handle appointment message type from socket
-      let appointmentData = undefined;
-      if (msg.message_type === 'appointment' && msg.appointment_id) {
-        const apt = msg.appointment_id;
-        const scheduledDate = apt.scheduled_for ? new Date(apt.scheduled_for) : null;
-        appointmentData = {
-          ...apt,
-          id: apt._id,
-          title: apt.note || 'Meeting Request',
-          date: scheduledDate ? scheduledDate.toLocaleDateString() : 'TBD',
-          time: scheduledDate ? scheduledDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'TBD',
-          duration: '30 minutes',
-          host_id: apt.host_id?._id || apt.host_id,
-        };
-      }
-
-      const mappedMsg = {
-        ...msg,
-        id: msgId,
-        sender: "other",
-        text: msg.message_text,
-        message_type: msg.message_type || 'text',
-        image_url: msg.image_url || null,
-        appointment: appointmentData,
-        time: msg.createdAt
-          ? new Date(msg.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-          : new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+  const updateAppointment = useCallback((appointment) => {
+    const conversation = appointment.conversation_id;
+    setLocalMessages(previous => {
+      if (!previous[conversation]) return previous;
+      return {
+        ...previous,
+        [conversation]: previous[conversation].map(message => {
+          if (message.appointment?.id !== appointment._id ||
+              message.appointment.updatedAt >= appointment.updatedAt) return message;
+          return { ...message, appointment: { ...message.appointment, ...appointment } };
+        }),
       };
-
-      setLocalMessages(prev => {
-        const rawConvoId = msg.conversation_id ?? msg.conversationId;
-        const convoId = rawConvoId ? rawConvoId.toString() : null;
-        if (!convoId) return prev;
-
-        const currentMsgs = prev[convoId] || [];
-
-        // Prevent duplicates — check _id, id, and also optimistic messages
-        // (optimistic msgs have timestamp IDs; real msgs have MongoDB ObjectIds)
-        const isDuplicate = currentMsgs.some(m => {
-          const existingId = (m._id || m.id || '').toString();
-          if (existingId === msgId) return true;
-          return false;
-        });
-        if (isDuplicate) return prev;
-
-        const updated = [...currentMsgs, mappedMsg];
-        _cachedMessages[convoId] = updated; // keep module cache in sync
-        return { ...prev, [convoId]: updated };
-      });
-    };
-    
-    socket.on("receiveMessage", handleReceive);
-
-    return () => {
-      socket.off("receiveMessage", handleReceive);
-    };
-  }, [currentUserId]);
-
-  // Update conversation list last-message preview when a new message arrives
-  useEffect(() => {
-    const handleConvoUpdate = (msg) => {
-      const rawConvoId = msg.conversation_id ?? msg.conversationId;
-      const convoId = rawConvoId ? rawConvoId.toString() : null;
-      if (!convoId) return;
-      setConversations(prev => prev.map(c => {
-        if (c.id === convoId) {
-          return {
-            ...c,
-            lastMessage: msg.message_text || "New message",
-            time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          };
-        }
-        return c;
-      }));
-    };
-    socket.on("receiveMessage", handleConvoUpdate);
-    return () => socket.off("receiveMessage", handleConvoUpdate);
+    });
   }, []);
 
-  /* ─── Socket listener for incoming appointments ─── */
+  const addMessages = useCallback((conversation, messages) => {
+    setLocalMessages(previous => ({
+      ...previous,
+      [conversation]: mergeMessages(previous[conversation] || EMPTY_MESSAGES, messages),
+    }));
+  }, []);
+
   useEffect(() => {
-    const handleNewAppointment = (apt) => {
-      const convoId = apt.conversation_id || apt.conversationId;
-      const hostIdStr = apt.host_id ? (apt.host_id._id || apt.host_id).toString() : null;
-      const isMe = hostIdStr === String(currentUserId);
-
-      const aptMsg = {
-        id: apt._id || Date.now(),
-        sender: isMe ? "me" : "other",
-        message_type: "appointment",
-        appointment: { ...apt, status: apt.status || "pending" },
-        time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-      };
-
-      setLocalMessages(prev => {
-        const currentMsgs = prev[convoId] || [];
-        if (currentMsgs.some(m => m.id === aptMsg.id)) return prev;
-        return { ...prev, [convoId]: [...currentMsgs, aptMsg] };
-      });
-    };
-    
-    const handleAppointmentUpdated = (updatedAppointment) => {
-      setLocalMessages(prev => {
-        const updated = { ...prev };
-        Object.keys(updated).forEach(convId => {
-          updated[convId] = updated[convId].map(msg => {
-            const currentAptId = msg.appointment?.id || msg.appointment?._id || msg.appointment_id;
-            if (msg.message_type === "appointment" && String(currentAptId) === String(updatedAppointment._id)) {
-              return { 
-                ...msg, 
-                appointment: { 
-                  ...msg.appointment, 
-                  ...updatedAppointment, 
-                  id: updatedAppointment._id 
-                } 
-              };
-            }
-            return msg;
-          });
-        });
-        return updated;
+    const handleMessage = (raw) => {
+      const message = mapMessage(raw);
+      addMessages(raw.conversation_id, [message]);
+      setConversations(previous => {
+        const conversation = previous.find(item => item.id === raw.conversation_id);
+        if (!conversation || conversation.lastPreviewAt > raw.createdAt) return previous;
+        return [{
+          ...conversation,
+          lastMessage: message.appointment ? 'Meeting request' : message.text,
+          lastPreviewAt: raw.createdAt,
+          time: message.time,
+        }, ...previous.filter(item => item.id !== conversation.id)];
       });
     };
 
-    socket.on("newAppointment", handleNewAppointment);
-    socket.on("appointmentUpdated", handleAppointmentUpdated);
-    
+    socket.on('receiveMessage', handleMessage);
+    socket.on('appointmentUpdated', updateAppointment);
     return () => {
-      socket.off("newAppointment", handleNewAppointment);
-      socket.off("appointmentUpdated", handleAppointmentUpdated);
+      socket.off('receiveMessage', handleMessage);
+      socket.off('appointmentUpdated', updateAppointment);
     };
-  }, [currentUserId]);
+  }, [addMessages, mapMessage, updateAppointment]);
 
-  const handleSend = async () => {
-    if (!messageInput.trim() || !activeConvo) return;
-    const text = messageInput.trim();
-    setMessageInput("");
-    setShowEmojiPicker(false);
-
-    // Optimistic UI — show the message instantly
-    const optimisticId = Date.now().toString();
-    const optimisticMsg = {
-      id: optimisticId,
-      sender: "me",
-      text: text,
-      message_type: "text",
-      time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-    };
-
-    setLocalMessages(prev => {
-      const updated = {
-        ...prev,
-        [activeConvo]: [...(prev[activeConvo] || []), optimisticMsg]
-      };
-      // Sync module cache so it stays consistent
-      _cachedMessages[activeConvo] = updated[activeConvo];
-      return updated;
-    });
-
-    // Update convo list preview immediately
-    setConversations(prev => prev.map(c =>
-      c.id === activeConvo ? { ...c, lastMessage: text, time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) } : c
-    ));
-
-    // Send via HTTP POST (reliable — works even if socket is disconnected)
-    // The server route broadcasts to the other user via socket automatically.
-    try {
-      let res;
+  useEffect(() => {
+    if (!activeConvo) return;
+    if (document.visibilityState === 'visible') markConversationRead(activeConvo);
+    const controller = new AbortController();
+    let loading = false;
+    let refreshAgain = false;
+    const refresh = async (afterCurrent = false) => {
+      if (loading) {
+        refreshAgain ||= afterCurrent;
+        return;
+      }
+      loading = true;
       try {
-        res = await api.post('/messages', {
-          conversation_id: activeConvo,
-          message_text: text,
-        });
-      } catch (firstErr) {
-        // If it was a network/cold-start error or 5xx, retry once after 1.5s
-        if (!firstErr.response || firstErr.response.status >= 500) {
-          await new Promise(r => setTimeout(r, 1500));
-          res = await api.post('/messages', {
-            conversation_id: activeConvo,
-            message_text: text,
-          });
-        } else {
-          throw firstErr;
+        const { data } = await api.get('/messages/' + activeConvo, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        addMessages(activeConvo, data.map(mapMessage));
+        setHistoryStatus({ conversation: activeConvo, error: false });
+      } catch {
+        if (!controller.signal.aborted) setHistoryStatus({ conversation: activeConvo, error: true });
+      } finally {
+        loading = false;
+        if (refreshAgain && !controller.signal.aborted) {
+          refreshAgain = false;
+          refresh();
         }
       }
-      // Replace optimistic message with the real server response
-      const serverMsg = res.data;
-      const realId = serverMsg._id ? serverMsg._id.toString() : optimisticId;
-      setLocalMessages(prev => {
-        const msgs = prev[activeConvo] || [];
-        const updatedMsgs = msgs.map(m =>
-          m.id === optimisticId
-            ? { ...m, id: realId, _id: serverMsg._id }
-            : m
-        );
-        // Sync module cache with real ID
-        _cachedMessages[activeConvo] = updatedMsgs;
-        return {
-          ...prev,
-          [activeConvo]: updatedMsgs,
-        };
-      });
-    } catch (err) {
-      // Mark the optimistic message as failed so the user knows
-      console.error('Send message failed:', err);
-      setLocalMessages(prev => {
-        const msgs = prev[activeConvo] || [];
-        return {
-          ...prev,
-          [activeConvo]: msgs.map(m =>
-            m.id === optimisticId
-              ? { ...m, text: `${m.text}  ⚠️`, failed: true }
-              : m
-          ),
-        };
-      });
+    };
+    const onConnect = () => refresh(true);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        markConversationRead(activeConvo);
+        refresh(true);
+      }
+    };
+    refresh();
+    const fallback = window.setInterval(() => {
+      if (!socket.connected && document.visibilityState === 'visible') refresh();
+    }, 5000);
+    socket.on('connect', onConnect);
+    window.addEventListener('online', onConnect);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      controller.abort();
+      window.clearInterval(fallback);
+      socket.off('connect', onConnect);
+      window.removeEventListener('online', onConnect);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [activeConvo, addMessages, mapMessage, historyRetry, markConversationRead]);
+
+  const submitMessage = async (payload) => {
+    const conversation = payload.conversation_id;
+    const ownerToken = localStorage.getItem("token");
+    const optimisticMessage = mapMessage({
+      ...payload,
+      sender_id: currentUserId,
+      createdAt: new Date().toISOString(),
+      delivery: 'sending',
+    });
+
+    shouldScroll.current = true;
+    addMessages(conversation, [optimisticMessage]);
+    try {
+      let response;
+      try {
+        response = await api.post('/messages', payload, { timeout: 15000 });
+      } catch (error) {
+        if (error.response?.status < 500) throw error;
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        if (localStorage.getItem("token") !== ownerToken) return;
+        response = await api.post('/messages', payload, { timeout: 35000 });
+      }
+      addMessages(conversation, [mapMessage(response.data)]);
+    } catch {
+      addMessages(conversation, [{
+        ...optimisticMessage,
+        delivery: 'failed',
+        retry: () => submitMessage(payload),
+      }]);
     }
   };
 
+  const handleSend = () => {
+    const text = draftRef.current.trim();
+    if (!text || !activeConvo) return;
+    draftRef.current = '';
+    setMessageInput('');
+    setShowEmojiPicker(false);
+    submitMessage({
+      conversation_id: activeConvo,
+      client_message_id: crypto.randomUUID(),
+      message_type: 'text',
+      message_text: text,
+    });
+  };
+
   const handleKeyDown = (e) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       handleSend();
     }
   };
 
   const handleEmojiClick = (emojiData) => {
-    setMessageInput(prev => prev + emojiData.emoji);
+    draftRef.current += emojiData.emoji;
+    setMessageInput(draftRef.current);
   };
 
   /* ─── Image Handling ─── */
@@ -1073,203 +838,58 @@ export default function MessagesPage() {
       return;
     }
     const reader = new FileReader();
-    reader.onloadend = () => {
-      setPendingImage({ dataUrl: reader.result, file });
+    reader.onload = () => {
+      const image = { dataUrl: reader.result, file, conversation: activeConvo };
+      pendingImageRef.current = image;
+      setPendingImage(image);
     };
     reader.readAsDataURL(file);
   };
 
   const handleCancelImage = () => {
+    pendingImageRef.current = null;
     setPendingImage(null);
   };
 
-  const handleSendImage = async () => {
-    if (!pendingImage || !activeConvo || imageSending) return;
-    setImageSending(true);
-
-    const optimisticId = Date.now().toString();
-    const optimisticMsg = {
-      id: optimisticId,
-      sender: "me",
-      text: "📷 Image",
-      message_type: "image",
-      image_url: pendingImage.dataUrl,
-      time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-    };
-
-    setLocalMessages(prev => {
-      const updated = {
-        ...prev,
-        [activeConvo]: [...(prev[activeConvo] || []), optimisticMsg]
-      };
-      _cachedMessages[activeConvo] = updated[activeConvo];
-      return updated;
-    });
-
-    setConversations(prev => prev.map(c =>
-      c.id === activeConvo ? { ...c, lastMessage: "📷 Image", time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) } : c
-    ));
-
+  const handleSendImage = () => {
+    const image = pendingImageRef.current;
+    if (!image || image.conversation !== activeConvo) return;
+    pendingImageRef.current = null;
     setPendingImage(null);
-
-    try {
-      let res;
-      try {
-        res = await api.post('/messages', {
-          conversation_id: activeConvo,
-          message_type: 'image',
-          image_url: pendingImage.dataUrl,
-        });
-      } catch (firstErr) {
-        if (!firstErr.response || firstErr.response.status >= 500) {
-          await new Promise(r => setTimeout(r, 1500));
-          res = await api.post('/messages', {
-            conversation_id: activeConvo,
-            message_type: 'image',
-            image_url: pendingImage.dataUrl,
-          });
-        } else {
-          throw firstErr;
-        }
-      }
-      const serverMsg = res.data;
-      const realId = serverMsg._id ? serverMsg._id.toString() : optimisticId;
-      setLocalMessages(prev => {
-        const msgs = prev[activeConvo] || [];
-        const updatedMsgs = msgs.map(m =>
-          m.id === optimisticId
-            ? { ...m, id: realId, _id: serverMsg._id }
-            : m
-        );
-        _cachedMessages[activeConvo] = updatedMsgs;
-        return {
-          ...prev,
-          [activeConvo]: updatedMsgs,
-        };
-      });
-    } catch (err) {
-      console.error('Send image failed:', err);
-      setLocalMessages(prev => {
-        const msgs = prev[activeConvo] || [];
-        return {
-          ...prev,
-          [activeConvo]: msgs.map(m =>
-            m.id === optimisticId
-              ? { ...m, text: "📷 Image ⚠️ Failed", failed: true }
-              : m
-          ),
-        };
-      });
-    } finally {
-      setImageSending(false);
-    }
+    submitMessage({
+      conversation_id: activeConvo,
+      client_message_id: crypto.randomUUID(),
+      message_type: 'image',
+      message_text: 'Image',
+      image_url: image.dataUrl,
+    });
   };
 
   /* ─── Create Appointment ─── */
   const handleCreateAppointment = async (formData) => {
     setAppointmentLoading(true);
-    const payload = {
-      conversationId: activeConvo,
-      title: formData.title,
-      date: formData.date,
-      time: formData.time,
-      duration: formData.duration,
-      note: formData.note,
-    };
+    setAppointmentError('');
     try {
-      const res = await api.post('/appointments', payload);
-      const created = res.data || { ...payload, id: Date.now().toString(), status: "pending", host_id: currentUserId };
-      const aptMsg = {
-        id: created._id || Date.now().toString(),
-        sender: "me",
-        message_type: "appointment",
-        appointment: { ...created, status: created.status || "pending" },
-        time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-      };
-      
-      setLocalMessages((prev) => ({
-        ...prev,
-        [activeConvo]: [...(prev[activeConvo] || []), aptMsg],
-      }));
-      
+      const { data } = await api.post('/appointments', { ...formData, conversationId: activeConvo });
+      addMessages(activeConvo, [mapMessage(data.message)]);
       setShowAppointmentModal(false);
-    } catch (_err) {
-      setShowAppointmentModal(false);
+    } catch (error) {
+      setAppointmentError(error.response?.data?.message || 'Could not create appointment');
     } finally {
       setAppointmentLoading(false);
     }
   };
 
-  /* ─── Accept / Reject Appointment ─── */
   const handleAppointmentAction = async (appointmentId, action) => {
-    // Optimistic UI Update
-    const expectedStatus = action === "accept" ? "accepted" : "rejected";
-    updateAppointmentStatus(appointmentId, expectedStatus);
-
+    setAppointmentError('');
     try {
-      await api.put(`/appointments/${appointmentId}/${action}`);
-    } catch (_err) {
-      // Rollback on failure
-      updateAppointmentStatus(appointmentId, "pending");
-      
-      // Safety fetch
-      try {
-        const res = await api.get(`/messages/${activeConvo}`);
-        const mappedMsgs = res.data.map(msg => {
-          const senderIdStr = msg.sender_id ? (msg.sender_id._id || msg.sender_id).toString() : null;
-          const isMe = senderIdStr === String(currentUserId);
-          return {
-            ...msg,
-            id: msg._id || String(Math.random()),
-            sender: isMe ? "me" : "other",
-            text: msg.message_text,
-            time: new Date(msg.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-            appointment: msg.appointment_id ? { ...msg.appointment_id, id: msg.appointment_id._id } : undefined
-          };
-        });
-        setLocalMessages(prev => ({
-          ...prev,
-          [activeConvo]: Array.isArray(mappedMsgs) ? mappedMsgs : []
-        }));
-      } catch (_safeguardErr) {
-        // handled by api interceptor
-      }
+      const { data } = action === 'cancel'
+        ? await api.delete('/appointments/' + appointmentId)
+        : await api.put('/appointments/' + appointmentId + '/' + action);
+      updateAppointment(data.appointment);
+    } catch (error) {
+      setAppointmentError(error.response?.data?.message || 'Could not update appointment');
     }
-  };
-
-  /* ─── Cancel Appointment (host only) ─── */
-  const handleCancelAppointment = async (appointmentId) => {
-    // Optimistic UI Update
-    updateAppointmentStatus(appointmentId, "cancelled");
-
-    try {
-      await api.delete(`/appointments/${appointmentId}`);
-    } catch (_err) {
-      updateAppointmentStatus(appointmentId, "pending");
-    }
-  };
-
-  /* ─── Shared status updater ─── */
-  const updateAppointmentStatus = (appointmentId, newStatus) => {
-    setLocalMessages((prev) => {
-      const updated = { ...prev };
-      Object.keys(updated).forEach((convId) => {
-        updated[convId] = updated[convId].map((msg) => {
-          const currentAptId = msg.appointment?.id || msg.appointment?._id || msg.appointment_id;
-          if (msg.message_type === "appointment" && String(currentAptId) === String(appointmentId)) {
-            return { ...msg, appointment: { ...msg.appointment, status: newStatus } };
-          }
-          return msg;
-        });
-      });
-      return updated;
-    });
-  };
-
-  const logout = () => {
-    localStorage.removeItem("token");
-    localStorage.removeItem("user");
-    window.location.href = "/";
   };
 
   return (
@@ -1359,13 +979,15 @@ export default function MessagesPage() {
                     transition={{ duration: 1, repeat: Infinity, ease: "linear" }} />
                   <p className="text-xs text-white/20 mt-3">Loading conversations…</p>
                 </div>
+              ) : conversationsError && !conversations.length ? (
+                <button className="m-4 text-sm underline" onClick={() => loadConversations()}>
+                  Could not load conversations. Try again
+                </button>
               ) : Array.isArray(filteredConversations) && filteredConversations.length > 0 ? (
                 filteredConversations.map((convo, i) => (
                   <ConversationItem key={convo.id} convo={convo} isActive={activeConvo === convo.id}
-                    onClick={() => {
-                      setActiveConvo(convo.id);
-                      navigate(`/chat/${convo.id}`);
-                    }} index={i} />
+                    unread={unreadConversations[convo.id] || 0}
+                    onClick={() => navigate("/chat/" + convo.id)} index={i} />
                 ))
               ) : (
                 <div className="flex flex-col items-center justify-center py-12">
@@ -1391,7 +1013,7 @@ export default function MessagesPage() {
                 initial={{ opacity: 0, y: -10 }} animate={{ opacity: 1, y: 0 }}
                 transition={{ delay: 0.3, duration: 0.2 }}>
                 <div className="flex items-center gap-3">
-                  <button onClick={() => { setActiveConvo(null); navigate('/messages'); }} className="md:hidden p-1 mr-1 text-white/60 hover:text-white transition-colors" aria-label="Back">
+                  <button onClick={() => navigate('/messages')} className="md:hidden p-1 mr-1 text-white/60 hover:text-white transition-colors" aria-label="Back">
                     {icons.back}
                   </button>
                   <div className="flex relative shrink-0">
@@ -1399,30 +1021,14 @@ export default function MessagesPage() {
                       style={{ background: "linear-gradient(135deg, rgba(139,92,246,0.35), rgba(59,130,246,0.3))", border: "1px solid rgba(var(--theme-white),0.1)" }}>
                       {activeConversation.avatar}
                     </div>
-                    {activeConversation.online && (
-                      <motion.div className="absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full"
-                        style={{ background: "rgba(52,211,153,0.9)", border: "2px solid rgba(10,6,24,0.9)", boxShadow: "0 0 8px rgba(52,211,153,0.4)" }}
-                        animate={{ scale: [1, 1.2, 1] }} transition={{ duration: 2, repeat: Infinity }} />
-                    )}
-                  </div>
+                              </div>
                   <div className="block">
                     <p className="text-sm font-semibold text-white/80 truncate max-w-[120px] sm:max-w-none">{activeConversation.name}</p>
-                    <div className="flex items-center gap-1.5">
-                      {activeConversation.online ? (
-                        <>
-                          <motion.div className="h-1.5 w-1.5 rounded-full" style={{ background: "rgba(52,211,153,0.8)" }}
-                            animate={{ opacity: [0.6, 1, 0.6] }} transition={{ duration: 2, repeat: Infinity }} />
-                          <span className="text-[11px] text-emerald-400/50">Online</span>
-                        </>
-                      ) : (
-                        <span className="text-[11px] text-white/20">Offline</span>
-                      )}
-                    </div>
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
                   <motion.button
-                    onClick={() => setShowAppointmentModal(true)}
+                    onClick={() => { setAppointmentError(''); setShowAppointmentModal(true); }}
                     className="flex items-center gap-1.5 rounded-xl px-3 py-2 text-[11px] font-semibold text-white/30 hover:text-white/70 transition-all duration-200"
                     style={{ background: "rgba(139,92,246,0.08)", border: "1px solid rgba(139,92,246,0.12)" }}
                     whileHover={{ scale: 1.05, boxShadow: "0 0 18px rgba(139,92,246,0.12)", borderColor: "rgba(139,92,246,0.25)" }}
@@ -1434,62 +1040,43 @@ export default function MessagesPage() {
               </motion.div>
             )}
 
-            {/* Messages Area */}
-            <div className="flex-1 overflow-y-auto overflow-x-hidden px-6 py-4" style={{ paddingBottom: "80px", scrollbarWidth: "thin", scrollbarColor: "rgba(var(--theme-white),0.08) transparent" }}>
-              <AnimatePresence mode="wait">
-                <motion.div key={activeConvo} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.2 }}>
-                  {messagesLoading ? (
-                    <div className="flex flex-col gap-4 py-6">
-                      {[...Array(5)].map((_, i) => (
-                        <motion.div key={i}
-                          className={`flex ${i % 2 === 0 ? 'justify-end' : 'justify-start'}`}
-                          initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: i * 0.06 }}>
-                          <motion.div
-                            className="h-10 rounded-3xl"
-                            style={{
-                              width: `${[55, 40, 65, 35, 50][i]}%`,
-                              background: i % 2 === 0
-                                ? "linear-gradient(135deg, rgba(139,92,246,0.2), rgba(59,130,246,0.15))"
-                                : "rgba(255,255,255,0.05)",
-                              border: "1px solid rgba(255,255,255,0.05)",
-                            }}
-                            animate={{ opacity: [0.4, 0.7, 0.4] }}
-                            transition={{ duration: 1.5, repeat: Infinity, ease: "easeInOut", delay: i * 0.2 }}
-                          />
-                        </motion.div>
-                      ))}
-                    </div>
-                  ) : currentMessages.length === 0 ? (
-                    <motion.div className="flex flex-col items-center justify-center h-full text-center py-20"
-                      initial={{ opacity: 0, scale: 0.9 }} animate={{ opacity: 1, scale: 1 }}>
-                      <div className="flex h-16 w-16 items-center justify-center rounded-2xl mb-4"
-                        style={{ background: "rgba(139,92,246,0.1)", border: "1px solid rgba(139,92,246,0.15)" }}>
-                        <svg className="w-8 h-8 text-white/20" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1}>
-                          <path strokeLinecap="round" strokeLinejoin="round" d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
-                        </svg>
-                      </div>
-                      <p className="text-sm text-white/25">No messages yet. Start the conversation!</p>
-                    </motion.div>
-                  ) : Array.isArray(currentMessages) ? (
-                    currentMessages.map((msg, i) =>
-                      msg.message_type === "appointment" ? (
-                        <AppointmentCard
-                          key={msg.id}
-                          appointment={{ ...msg.appointment, sender: msg.sender }}
-                          index={i}
-                          currentUserId={currentUserId}
-                          onAccept={(id) => handleAppointmentAction(id, "accept")}
-                          onReject={(id) => handleAppointmentAction(id, "reject")}
-                          onCancel={(id) => handleCancelAppointment(id)}
-                        />
-                      ) : (
-                        <ChatBubble key={msg.id} message={msg} index={i} isLightTheme={isLightTheme} />
-                      )
-                    )
-                  ) : null}
-                  <div ref={messagesEndRef} />
-                </motion.div>
-              </AnimatePresence>
+            {appointmentError && !showAppointmentModal && (
+              <p role="alert" className="px-6 py-2 text-sm text-red-300">{appointmentError}</p>
+            )}
+            <div ref={messageListRef} role="log" aria-label="Chat messages" aria-live="off"
+              onScroll={(event) => {
+                const list = event.currentTarget;
+                shouldScroll.current = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+              }}
+              className="flex-1 overflow-y-auto overflow-x-hidden px-6 py-4"
+              style={{ paddingBottom: "80px", scrollbarWidth: "thin" }}>
+              {activeConvo && historyStatus?.conversation === activeConvo && historyStatus.error && (
+                <div role="alert" className="mb-4 text-sm text-white/70">
+                  Could not load messages.{' '}
+                  <button className="underline" onClick={() => {
+                    setHistoryStatus(null);
+                    setHistoryRetry(value => value + 1);
+                  }}>Try again</button>
+                </div>
+              )}
+              {activeConvo && currentMessages.length === 0 && (
+                historyStatus?.conversation !== activeConvo
+                  ? <p role="status" className="py-20 text-center text-sm text-white/60">Loading messages...</p>
+                  : !historyStatus.error && <p className="py-20 text-center text-sm text-white/50">No messages yet. Start the conversation!</p>
+              )}
+              {currentMessages.map((message, index) => message.appointment ? (
+                <AppointmentCard
+                  key={messageKey(message)}
+                  appointment={{ ...message.appointment, sender: message.sender }}
+                  index={index}
+                  currentUserId={currentUserId}
+                  onAccept={(id) => handleAppointmentAction(id, "accept")}
+                  onReject={(id) => handleAppointmentAction(id, "reject")}
+                  onCancel={(id) => handleAppointmentAction(id, "cancel")}
+                />
+              ) : (
+                <ChatBubble key={messageKey(message)} message={message} isLightTheme={isLightTheme} />
+              ))}
             </div>
 
             {/* Input Area */}
@@ -1514,22 +1101,24 @@ export default function MessagesPage() {
                     exit={{ opacity: 0, y: 10, scale: 0.95 }}
                     transition={{ duration: 0.15 }}
                   >
-                    <EmojiPicker
-                      onEmojiClick={handleEmojiClick}
-                      theme="dark"
-                      searchDisabled={false}
-                      skinTonesDisabled
-                      width="100%"
-                      height={350}
-                      previewConfig={{ showPreview: false }}
-                      style={{ background: "rgba(12,8,28,0.97)", border: "1px solid rgba(var(--theme-white),0.1)", borderRadius: "16px" }}
-                    />
+                    <React.Suspense fallback={<p role="status" className="p-4 text-sm">Loading emoji picker...</p>}>
+                      <EmojiPicker
+                        onEmojiClick={handleEmojiClick}
+                        theme="dark"
+                        searchDisabled={false}
+                        skinTonesDisabled
+                        width="100%"
+                        height={350}
+                        previewConfig={{ showPreview: false }}
+                        style={{ background: "rgba(12,8,28,0.97)", border: "1px solid rgba(var(--theme-white),0.1)", borderRadius: "16px" }}
+                      />
+                    </React.Suspense>
                   </motion.div>
                 )}
               </AnimatePresence>
 
               {/* Image Preview Bar */}
-              {pendingImage && (
+              {pendingImage?.conversation === activeConvo && pendingImage && (
                 <div className="flex items-center gap-3 px-3 py-2 rounded-xl mb-2" style={{ background: 'rgba(139,92,246,0.08)', border: '1px solid rgba(139,92,246,0.15)' }}>
                   <img src={pendingImage.dataUrl} alt="Preview" className="h-16 w-16 rounded-lg object-cover" />
                   <div className="flex-1 min-w-0">
@@ -1541,15 +1130,12 @@ export default function MessagesPage() {
                   </motion.button>
                   <motion.button
                     onClick={handleSendImage}
-                    disabled={imageSending}
                     className="shrink-0 flex items-center justify-center h-9 w-9 rounded-xl"
                     style={{ background: 'linear-gradient(135deg, rgba(139,92,246,0.5), rgba(59,130,246,0.4))', border: '1px solid rgba(139,92,246,0.3)', color: 'rgba(var(--theme-white),0.9)' }}
                     whileHover={{ scale: 1.1 }} whileTap={{ scale: 0.9 }}
                     title="Send Image"
                   >
-                    {imageSending ? (
-                      <svg className="w-4 h-4 animate-spin" fill="none" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"/><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
-                    ) : icons.send}
+                    {icons.send}
                   </motion.button>
                 </div>
               )}
@@ -1583,13 +1169,20 @@ export default function MessagesPage() {
                   type="text"
                   placeholder="Type a message..."
                   value={messageInput}
-                  onChange={(e) => setMessageInput(e.target.value)}
+                  onChange={(event) => {
+                    draftRef.current = event.target.value;
+                    setMessageInput(event.target.value);
+                  }}
+                  maxLength={1000}
+                  disabled={!activeConversation}
                   onKeyDown={handleKeyDown}
                   autoComplete="off"
                   className="flex-1 bg-transparent text-sm text-white/80 placeholder-white/20 outline-none px-2 py-1"
                 />
                 <motion.button
                   onClick={handleSend}
+                  aria-label="Send message"
+                  disabled={!messageInput.trim() || !activeConversation}
                   className="shrink-0 flex items-center justify-center h-9 w-9 rounded-xl transition-all duration-200"
                   style={{
                     background: messageInput.trim() ? "linear-gradient(135deg, rgba(139,92,246,0.5), rgba(59,130,246,0.4))" : "rgba(var(--theme-white),0.04)",
@@ -1612,6 +1205,7 @@ export default function MessagesPage() {
         onClose={() => setShowAppointmentModal(false)}
         onSubmit={handleCreateAppointment}
         isLoading={appointmentLoading}
+        error={appointmentError}
       />
 
       {/* ══════ MOBILE BOTTOM NAV BAR ══════ */}

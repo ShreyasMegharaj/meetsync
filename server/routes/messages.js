@@ -3,6 +3,7 @@ const mongoose = require('mongoose');
 const Message = require('../models/messages');
 const Conversation = require('../models/conversation');
 const authMiddleware = require('../middleware/authMiddleware');
+const { emitToUsers } = require('../utils/socketRooms');
 
 const router = express.Router();
 
@@ -41,7 +42,7 @@ router.get('/:conversationId', authMiddleware, async (req, res) => {
           { path: 'client_id', select: 'name username profile_picture' }
         ]
       })
-      .sort({ createdAt: 1 });
+      .sort({ createdAt: 1, _id: 1 });
 
     res.status(200).json(messages);
 
@@ -58,7 +59,7 @@ Send a message
 */
 router.post('/', authMiddleware, async (req, res) => {
   try {
-    const { conversation_id, message_text, message_type, image_url } = req.body;
+    const { conversation_id, message_text, message_type, image_url, client_message_id } = req.body;
 
     if (!conversation_id) {
       return res.status(400).json({ message: 'Conversation ID is required' });
@@ -69,17 +70,24 @@ router.post('/', authMiddleware, async (req, res) => {
     }
 
     const type = message_type || 'text';
+    if (!['text', 'image'].includes(type)) {
+      return res.status(400).json({ message: 'Invalid message type' });
+    }
+    if (client_message_id !== undefined &&
+        (typeof client_message_id !== 'string' || !/^[a-zA-Z0-9-]{1,64}$/.test(client_message_id))) {
+      return res.status(400).json({ message: 'Invalid client message ID' });
+    }
 
     // Validate based on type
     if (type === 'text') {
-      if (!message_text || !message_text.trim()) {
+      if (typeof message_text !== 'string' || !message_text.trim()) {
         return res.status(400).json({ message: 'Message text is required for text messages' });
       }
       if (message_text.trim().length > 1000) {
         return res.status(400).json({ message: 'Message cannot exceed 1000 characters' });
       }
     } else if (type === 'image') {
-      if (!image_url) {
+      if (typeof image_url !== 'string' || !image_url) {
         return res.status(400).json({ message: 'Image data is required for image messages' });
       }
       // ~2MB base64 limit
@@ -107,33 +115,40 @@ router.post('/', authMiddleware, async (req, res) => {
       sender_id: req.user.id,
       message_type: type,
     };
+    if (client_message_id) messageData.client_message_id = client_message_id;
 
     if (type === 'text') {
       messageData.message_text = message_text.trim();
     } else if (type === 'image') {
       messageData.image_url = image_url;
-      messageData.message_text = message_text?.trim() || '📷 Image';
+      messageData.message_text = typeof message_text === 'string' && message_text.trim()
+        ? message_text.trim() : '📷 Image';
     }
 
-    const message = await Message.create(messageData);
-
-    conversation.last_message_at = new Date();
-    await conversation.save();
-
-    await message.populate(
-      'sender_id',
-      'name username profile_picture'
-    );
-
-    // Broadcast to ALL sockets in the conversation room.
-    // The client filters out the sender's own messages to avoid duplicates.
-    const io = req.app.get('io');
-    if (io) {
-      const room = conversation_id.toString();
-      io.to(room).emit('receiveMessage', message);
+    let message;
+    let created = true;
+    try {
+      message = await Message.create(messageData);
+    } catch (error) {
+      if (error.code !== 11000 || !client_message_id) throw error;
+      message = await Message.findOne({ conversation_id, sender_id: req.user.id, client_message_id });
+      if (!message) throw error;
+      created = false;
     }
 
-    res.status(201).json(message);
+    // Publish the stored message as soon as it exists. History can recover a missed event.
+    if (created) {
+      emitToUsers(req.app.get('io'), conversation.participants, 'receiveMessage', message);
+    }
+
+    await Promise.all([
+      Conversation.updateOne({ _id: conversation_id }, { $max: { last_message_at: message.createdAt } })
+        .catch((error) => console.error('Update conversation activity error:', error)),
+      message.populate('sender_id', 'name username profile_picture')
+        .catch((error) => console.error('Populate message sender error:', error)),
+    ]);
+
+    res.status(created ? 201 : 200).json(message);
 
   } catch (error) {
     console.error('Send message error:', error);

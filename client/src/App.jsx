@@ -1,4 +1,6 @@
+import { useEffect } from "react";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
+import api from "./utils/api";
 import ErrorBoundary from "./components/ErrorBoundary";
 import ProtectedRoute from "./routes/ProtectedRoute";
 import { ThemeProvider } from "./context/ThemeContext";
@@ -39,6 +41,10 @@ function ProfileRedirect() {
 }
 
 function App() {
+  // Wake up sleeping backend container immediately upon app launch (Render free tier cold start)
+  useEffect(() => {
+    api.get("/health").catch(() => {});
+  }, []);
   return (
     <ErrorBoundary>
       <ThemeProvider>

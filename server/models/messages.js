@@ -15,6 +15,8 @@ const messageSchema = new mongoose.Schema(
       required: [true, 'Sender ID is required'],
     },
 
+    client_message_id: String,
+
     message_type: {
       type: String,
       enum: ['text', 'image', 'appointment'],
@@ -44,5 +46,9 @@ const messageSchema = new mongoose.Schema(
 );
 
 messageSchema.index({ conversation_id: 1, createdAt: -1 });
+messageSchema.index(
+  { conversation_id: 1, sender_id: 1, client_message_id: 1 },
+  { unique: true, partialFilterExpression: { client_message_id: { $type: 'string' } } }
+);
 
 module.exports = mongoose.model('Message', messageSchema);

@@ -17,6 +17,9 @@ const mongoose = require('mongoose');
 const cors = require('cors');
 const http = require('http');
 const { Server } = require('socket.io');
+const jwt = require('jsonwebtoken');
+const Message = require('./models/messages');
+const { userRoom } = require('./utils/socketRooms');
 
 const startReminderJob = require('./scheduler/reminder');
 
@@ -54,28 +57,26 @@ const io = new Server(server, {
     methods: ["GET", "POST"],
     credentials: true
   },
-  transports: ['websocket', 'polling'],
+  transports: ['polling', 'websocket'],
   pingTimeout: 60000,
   pingInterval: 25000,
 });
 
 app.set('io', io);
 
-io.on('connection', (socket) => {
-
-  socket.on('joinConversation', (conversationId) => {
-    socket.join(conversationId);
-  });
-
-  socket.on('authenticate', (userId) => {
-    if (userId) {
-      socket.join(userId);
-    }
-  });
-
-  socket.on('disconnect', () => {
-  });
+io.use((socket, next) => {
+  try {
+    const decoded = jwt.verify(socket.handshake.auth.token, process.env.JWT_SECRET);
+    const userId = decoded.userId || decoded.id;
+    if (!mongoose.isObjectIdOrHexString(userId)) return next(new Error('Unauthorized'));
+    socket.data.userId = userId;
+    next();
+  } catch {
+    next(new Error('Unauthorized'));
+  }
 });
+
+io.on('connection', (socket) => socket.join(userRoom(socket.data.userId)));
 
 app.use(cors(corsOptions));
 app.use(express.json({ limit: "50mb" }));
@@ -96,11 +97,18 @@ app.use((req, res) => {
   res.status(404).json({ message: 'Route not found' });
 });
 
+app.use((err, req, res, next) => {
+  console.error('Server error:', err);
+  if (res.headersSent) return next(err);
+  res.status(err.status || 500).json({ message: err.message || 'Internal Server Error' });
+});
+
 
 
 mongoose
   .connect(process.env.MONGO_URI)
-  .then(() => {
+  .then(async () => {
+    await Message.init();
     console.log('✅ MongoDB Connected');
     startReminderJob();
     const PORT = process.env.PORT || 5000;

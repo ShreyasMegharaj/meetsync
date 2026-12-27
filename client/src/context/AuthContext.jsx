@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, useEffect } from "react";
+import { createContext, useContext, useState, useEffect, useCallback } from "react";
 import api from "../utils/api";
 import socket from "../utils/socket";
 
@@ -8,6 +8,30 @@ export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);
   const [token, setToken] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [unreadConversations, setUnreadConversations] = useState({});
+  const userId = user?.id || user?._id;
+
+  const markConversationRead = useCallback((conversationId) => {
+    setUnreadConversations(previous => {
+      if (!previous[conversationId]) return previous;
+      const next = { ...previous };
+      delete next[conversationId];
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!userId) return;
+    const receiveMessage = (message) => {
+      const sender = message.sender_id?._id || message.sender_id?.id || message.sender_id;
+      const conversation = message.conversation_id;
+      if (String(sender) === String(userId)) return;
+      if (document.visibilityState === 'visible' && window.location.pathname === `/chat/${conversation}`) return;
+      setUnreadConversations(previous => ({ ...previous, [conversation]: (previous[conversation] || 0) + 1 }));
+    };
+    socket.on('receiveMessage', receiveMessage);
+    return () => socket.off('receiveMessage', receiveMessage);
+  }, [userId]);
 
   useEffect(() => {
     const storedToken = localStorage.getItem("token");
@@ -49,6 +73,7 @@ export const AuthProvider = ({ children }) => {
 
     setToken(null);
     setUser(null);
+    setUnreadConversations({});
 
     socket.disconnect();
   };
@@ -62,7 +87,7 @@ export const AuthProvider = ({ children }) => {
   };
 
   return (
-    <AuthContext.Provider value={{ user, token, loading, login, logout, updateUser }}>
+    <AuthContext.Provider value={{ user, token, loading, login, logout, updateUser, unreadConversations, markConversationRead }}>
       {children}
     </AuthContext.Provider>
   );

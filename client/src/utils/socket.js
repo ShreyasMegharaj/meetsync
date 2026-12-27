@@ -9,8 +9,9 @@ const socketUrl = API_BASE.endsWith("/api")
 
 const socket = io(socketUrl, {
   withCredentials: true,
-  transports: ["websocket", "polling"],
+  transports: ["polling", "websocket"],
   autoConnect: false,
+  auth: (callback) => callback({ token: localStorage.getItem("token") }),
   reconnection: true,
   reconnectionAttempts: Infinity,
   reconnectionDelay: 500,

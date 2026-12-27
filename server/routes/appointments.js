@@ -4,6 +4,7 @@ const Appointment = require('../models/appointment');
 const Conversation = require('../models/conversation');
 const Message = require('../models/messages');
 const authMiddleware = require('../middleware/authMiddleware');
+const { emitToUsers } = require('../utils/socketRooms');
 
 const router = express.Router();
 
@@ -37,10 +38,10 @@ router.get('/', authMiddleware, async (req, res) => {
 // --------------------------------------------------
 router.post('/', authMiddleware, async (req, res) => {
   try {
-    const { date, time, note } = req.body;
+    const { date, time, scheduledFor, title, duration, note } = req.body;
     const conversation_id = req.body.conversation_id || req.body.conversationId;
 
-    if (!conversation_id || !date || !time) {
+    if (!conversation_id || (!scheduledFor && (!date || !time))) {
       return res.status(400).json({ message: 'Conversation ID, date and time are required' });
     }
 
@@ -61,8 +62,7 @@ router.post('/', authMiddleware, async (req, res) => {
       return res.status(403).json({ message: 'Access denied' });
     }
 
-    // Convert date + time to proper Date object
-    const scheduledDate = new Date(`${date}T${time}`);
+    const scheduledDate = new Date(scheduledFor || `${date}T${time}`);
     if (isNaN(scheduledDate.getTime())) {
       return res.status(400).json({ message: 'Invalid date or time format' });
     }
@@ -80,13 +80,15 @@ router.post('/', authMiddleware, async (req, res) => {
       host_id: req.user.id,
       client_id: clientId,
       scheduled_for: scheduledDate,
+      title,
+      duration,
       note: note ? note.trim() : '',
       status: 'pending',
       reminder_sent: false
     });
 
     // Create appointment message inside chat
-    await Message.create({
+    const message = await Message.create({
       conversation_id,
       sender_id: req.user.id,
       message_type: 'appointment',
@@ -95,26 +97,16 @@ router.post('/', authMiddleware, async (req, res) => {
     });
 
     // Update conversation activity
-    await Conversation.findByIdAndUpdate(conversation_id, {
-      last_message_at: new Date()
-    });
+    await Conversation.updateOne({ _id: conversation_id }, { $max: { last_message_at: message.createdAt } });
 
-    const populatedApt = await Appointment.findById(appointment._id)
-      .populate('host_id', 'name username profile_picture')
-      .populate('client_id', 'name username profile_picture');
-
-    // Broadcast the appointment to the room via Socket
-    const io = req.app.get('io');
-    if (io) {
-      io.to(conversation_id.toString()).emit('newAppointment', {
-        ...populatedApt.toObject(),
-        conversationId: conversation_id
-      });
-    }
-
-    res.status(201).json(appointment);
+    const chatMessage = { ...message.toObject(), appointment_id: appointment.toObject() };
+    emitToUsers(req.app.get('io'), conversation.participants, 'receiveMessage', chatMessage);
+    res.status(201).json({ ...appointment.toObject(), message: chatMessage });
 
   } catch (error) {
+    if (error instanceof mongoose.Error.ValidationError) {
+      return res.status(400).json({ message: error.message });
+    }
     console.error('Create appointment error:', error);
     res.status(500).json({ message: 'Server error' });
   }
@@ -146,10 +138,7 @@ router.put('/:id/accept', authMiddleware, async (req, res) => {
     appointment.status = 'accepted';
     await appointment.save();
 
-    const io = req.app.get('io');
-    if (io) {
-      io.to(appointment.conversation_id.toString()).emit('appointmentUpdated', appointment.toObject());
-    }
+    emitToUsers(req.app.get('io'), [appointment.host_id, appointment.client_id], 'appointmentUpdated', appointment);
 
     res.status(200).json({
       message: 'Appointment accepted',
@@ -188,10 +177,7 @@ router.put('/:id/reject', authMiddleware, async (req, res) => {
     appointment.status = 'rejected';
     await appointment.save();
 
-    const io = req.app.get('io');
-    if (io) {
-      io.to(appointment.conversation_id.toString()).emit('appointmentUpdated', appointment.toObject());
-    }
+    emitToUsers(req.app.get('io'), [appointment.host_id, appointment.client_id], 'appointmentUpdated', appointment);
 
     res.status(200).json({
       message: 'Appointment rejected',
@@ -228,10 +214,7 @@ router.delete('/:id', authMiddleware, async (req, res) => {
     appointment.status = 'cancelled';
     await appointment.save();
 
-    const io = req.app.get('io');
-    if (io) {
-      io.to(appointment.conversation_id.toString()).emit('appointmentUpdated', appointment.toObject());
-    }
+    emitToUsers(req.app.get('io'), [appointment.host_id, appointment.client_id], 'appointmentUpdated', appointment);
 
     res.status(200).json({ message: 'Appointment cancelled', appointment });
 

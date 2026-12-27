@@ -1,8 +1,9 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import api from "../utils/api";
 import { Link, useNavigate } from "react-router-dom";
 import socket from "../utils/socket";
+import { useAuth } from "../context/AuthContext";
 
 const icons = {
   bell: (<svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}><path strokeLinecap="round" strokeLinejoin="round" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9" /></svg>),
@@ -15,15 +16,14 @@ export default function NotificationBell() {
   const [activeTab, setActiveTab] = useState('requests');
   const [requests, setRequests] = useState([]);
   const [conversations, setConversations] = useState([]);
-  const [hasUnread, setHasUnread] = useState(false);
   const [loadingAction, setLoadingAction] = useState(null);
 
   const navigate = useNavigate();
   const dropdownRef = useRef(null);
 
-  const storedUser = localStorage.getItem("user");
-  const user = storedUser ? JSON.parse(storedUser) : null;
+  const { user, unreadConversations } = useAuth();
   const currentUserId = user?._id || user?.id;
+  const hasUnread = requests.length > 0 || Object.keys(unreadConversations).length > 0;
 
   useEffect(() => {
     const handleClickOutside = (e) => {
@@ -35,7 +35,7 @@ export default function NotificationBell() {
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
 
-  const fetchData = async () => {
+  const fetchData = useCallback(async () => {
     try {
       const token = localStorage.getItem("token");
       if (!token) return;
@@ -50,35 +50,27 @@ export default function NotificationBell() {
       setRequests(fetchedRequests);
       setConversations(fetchedConvos);
       
-      const unreadConvos = fetchedConvos.some(c => c.unread > 0);
-      setHasUnread(fetchedRequests.length > 0 || unreadConvos);
     } catch (_err) {
       // handled by api interceptor
     }
-  };
+  }, []);
 
   useEffect(() => {
     fetchData();
 
     const handleNewRequest = () => fetchData();
-    const handleReceiveMessage = () => fetchData();
     const handleRequestAccepted = () => fetchData();
 
     socket.on("new_request", handleNewRequest);
-    socket.on("receiveMessage", handleReceiveMessage);
     socket.on("request_accepted", handleRequestAccepted);
-    
-    if (currentUserId) {
-      socket.emit('authenticate', currentUserId);
-    }
+    socket.on("connect", fetchData);
 
     return () => {
       socket.off("new_request", handleNewRequest);
-      socket.off("receiveMessage", handleReceiveMessage);
       socket.off("request_accepted", handleRequestAccepted);
+      socket.off("connect", fetchData);
     };
-  // eslint-disable-next-line
-  }, [currentUserId]);
+  }, [currentUserId, fetchData]);
 
   const handleRequestAction = async (requestId, action) => {
     setLoadingAction(requestId);
@@ -101,7 +93,14 @@ export default function NotificationBell() {
   return (
     <div className="relative" ref={dropdownRef}>
       <motion.button 
-        onClick={() => setIsOpen(!isOpen)}
+        aria-label={hasUnread ? "Unread notifications" : "Notifications"}
+        onClick={() => {
+          if (!isOpen) {
+            fetchData();
+            if (Object.keys(unreadConversations).length) setActiveTab('messages');
+          }
+          setIsOpen(!isOpen);
+        }}
         className="relative flex items-center justify-center h-10 w-10 rounded-xl text-white/30 hover:text-white/60 transition-colors duration-300"
         style={{ background: "rgba(var(--theme-white),0.03)", border: "1px solid rgba(var(--theme-white),0.06)" }}
         whileHover={{ scale: 1.08, borderColor: "rgba(var(--theme-white),0.12)" }}
@@ -186,6 +185,7 @@ export default function NotificationBell() {
                   conversations.map((conv) => {
                     const name = conv.otherUser?.name || conv.otherUser?.username || "Unknown";
                     const init = name.charAt(0).toUpperCase();
+                    const unread = unreadConversations[conv._id || conv.id] || 0;
                     return (
                       <div key={conv._id || conv.id} onClick={() => handleOpenChat(conv._id || conv.id)} className="flex items-center gap-3 p-3 rounded-xl hover:bg-white/5 transition-colors cursor-pointer">
                         <div className="h-10 w-10 shrink-0 rounded-full border border-white/10 overflow-hidden bg-white/5 flex items-center justify-center text-xs font-bold text-white/70">
@@ -197,11 +197,11 @@ export default function NotificationBell() {
                         </div>
                         <div className="flex-1 min-w-0">
                           <p className="text-sm font-semibold text-white/90 truncate">{name}</p>
-                          <p className="text-xs text-white/40 truncate">{conv.lastMessage?.text || "Started a chat"}</p>
+                          <p className="text-xs text-white/40 truncate">{unread ? 'New messages' : 'Open conversation'}</p>
                         </div>
-                        {conv.unread > 0 && (
+                        {unread > 0 && (
                           <div className="h-5 w-5 rounded-full bg-violet-500 flex items-center justify-center text-[10px] font-bold text-white shrink-0">
-                            {conv.unread}
+                            {unread}
                           </div>
                         )}
                       </div>
