@@ -8,11 +8,12 @@ const router = express.Router();
 
 router.get('/search', authMiddleware, async (req, res) => {
   try {
-    const query = req.query.q;
-
-    if (!query) {
-      return res.json([]);
+    const { q } = req.query;
+    if (q === undefined || (typeof q === 'string' && !q.trim())) return res.json([]);
+    if (typeof q !== 'string' || q.length > 50) {
+      return res.status(400).json({ message: 'Search must be at most 50 characters' });
     }
+    const query = q.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
     const users = await User.find({
       $or: [
@@ -37,8 +38,11 @@ router.put('/profile', authMiddleware, async (req, res) => {
     const { bio, profile_picture } = req.body;
 
     
-    if (bio !== undefined && bio.length > 200) {
+    if (bio !== undefined && (typeof bio !== 'string' || bio.length > 200)) {
       return res.status(400).json({ message: 'Bio cannot exceed 200 characters' });
+    }
+    if (profile_picture !== undefined && typeof profile_picture !== 'string') {
+      return res.status(400).json({ message: 'Profile picture must be a string' });
     }
 
 
@@ -54,7 +58,7 @@ router.put('/profile', authMiddleware, async (req, res) => {
     const updatedUser = await User.findByIdAndUpdate(
       req.user.id,
       updates,
-      { new: true, runValidators: true }
+      { returnDocument: 'after', runValidators: true }
     ).select('name username bio profile_picture');
 
     // 5️⃣ Safety check

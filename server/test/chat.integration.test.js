@@ -154,6 +154,7 @@ test('two-account chat, connection requests and appointments', async (t) => {
   assert.equal(deliveries.filter(message => message.message_text.startsWith('Burst message ')).length, burst.length);
 
   bobSocket.disconnect();
+  bobSecondSocket.disconnect();
   const offline = await send(alice.token, { message_text: 'Sent while Bob was offline', client_message_id: randomUUID() });
   const reconnected = nextEvent(bobSocket, 'connect');
   bobSocket.connect();
@@ -182,4 +183,88 @@ test('two-account chat, connection requests and appointments', async (t) => {
   await request(`/appointments/${cancel._id}`, { method: 'DELETE', token: alice.token });
   const appointments = await request('/appointments', { token: bob.token });
   assert.deepEqual(appointments.map(item => item.status).sort(), ['accepted', 'cancelled', 'rejected']);
+});
+
+test('presence follows the first connection and the final disconnection', async (t) => {
+  const [viewer, peer] = await Promise.all([register('Watcher'), register('Peer')]);
+  const watcher = openSocket(t, viewer.token);
+  const first = openSocket(t, peer.token);
+  const second = openSocket(t, peer.token);
+  const connect = async (socket) => {
+    const ready = nextEvent(socket, 'connect');
+    socket.connect();
+    await ready;
+  };
+  await connect(watcher);
+
+  const watch = (id) => watcher.timeout(4000).emitWithAck('presence:watch', id);
+  assert.equal(await watch('invalid'), null);
+  assert.equal(await watch(peer.user.id), false);
+  const changes = [];
+  watcher.on('presence:changed', (update) => changes.push(update));
+
+  const online = nextEvent(watcher, 'presence:changed');
+  await connect(first);
+  assert.deepEqual(await online, { userId: peer.user.id, online: true });
+  await connect(second);
+  first.disconnect();
+  assert.equal(await watch(peer.user.id), true);
+
+  const offline = nextEvent(watcher, 'presence:changed', (update) => !update.online);
+  second.disconnect();
+  assert.deepEqual(await offline, { userId: peer.user.id, online: false });
+  assert.equal(await watch(peer.user.id), false);
+
+  const resumed = nextEvent(watcher, 'presence:changed');
+  await connect(first);
+  assert.deepEqual(await resumed, { userId: peer.user.id, online: true });
+  assert.deepEqual(changes.map(update => update.online), [true, false, true]);
+});
+
+test('literal searches, declined requests and simultaneous actions', async () => {
+  const [alice, bob, other] = await Promise.all([register('Tester'), register('Receiver'), register('Contact')]);
+  const sendRequest = (sender, recipient, status) => request('/requests/send', {
+    method: 'POST', token: sender.token, data: { to_user: recipient.user.id }, status,
+  });
+  assert.deepEqual(await request('/users/search?q=%5B', { token: alice.token }), []);
+  assert.deepEqual(await request('/users/search?q=%2E%2A', { token: alice.token }), []);
+
+  const sent = await sendRequest(alice, bob, 201);
+  await request(`/requests/${sent._id}/reject`, { method: 'PUT', token: bob.token });
+  const resent = await sendRequest(alice, bob, 201);
+  assert.equal(resent._id, sent._id);
+  assert.equal(resent.status, 'pending');
+
+  await Promise.all([
+    sendRequest(alice, other, [201, 400]),
+    sendRequest(other, alice, [201, 400]),
+  ]);
+  const [aliceIncoming, otherIncoming] = await Promise.all([alice, other].map(
+    ({ token }) => request('/requests/incoming', { token })
+  ));
+  assert.equal(aliceIncoming.length + otherIncoming.length, 1);
+
+  const startChat = () => request('/conversations', {
+    method: 'POST', token: alice.token, data: { username: bob.user.username }, status: [200, 201],
+  });
+  const chats = await Promise.all(Array.from({ length: 8 }, startChat));
+  assert.equal(new Set(chats.map(chat => chat._id)).size, 1);
+  const room = chats[0]._id;
+  const accepted = await request(`/requests/${resent._id}/accept`, { method: 'PUT', token: bob.token });
+  assert.equal(accepted.conversationId, room);
+  const listed = await request('/conversations', { token: bob.token });
+  assert.deepEqual(listed.map(chat => chat._id), [room]);
+
+  const appointment = await request('/appointments', {
+    method: 'POST', token: alice.token, status: 201,
+    data: { conversationId: room, scheduledFor: new Date(Date.now() + 3 * 86400000).toISOString() },
+  });
+  const responses = await Promise.all(['accept', 'reject'].map(action =>
+    request(`/appointments/${appointment._id}/${action}`, { method: 'PUT', token: bob.token, status: [200, 409] })
+  ));
+  const applied = responses.filter(response => response.appointment);
+  assert.equal(applied.length, 1);
+  assert.match(responses.find(response => !response.appointment).message, /Appointment already/);
+  const [saved] = await request('/appointments', { token: bob.token });
+  assert.equal(saved.status, applied[0].appointment.status);
 });

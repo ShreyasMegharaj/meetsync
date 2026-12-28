@@ -2,16 +2,20 @@ const express = require('express');
 const mongoose = require('mongoose');
 const Request = require('../models/Request');
 const Conversation = require('../models/conversation');
+const User = require('../models/User');
 const authMiddleware = require('../middleware/authMiddleware');
 const { emitToUsers } = require('../utils/socketRooms');
 
 const router = express.Router();
+const awaitingResponse = { $in: ['pending', 'accepting'] };
+const validId = (id) => typeof id === 'string' && mongoose.isObjectIdOrHexString(id);
 
 // Get connection status between current user and target user
 router.get('/status/:userId', authMiddleware, async (req, res) => {
   try {
     const currentUserId = req.user.id;
-    const targetUserId = req.params.userId;
+    if (!validId(req.params.userId)) return res.status(400).json({ message: 'Invalid user ID' });
+    const targetUserId = req.params.userId.toLowerCase();
 
     if (currentUserId === targetUserId) {
       return res.json({ status: 'self' });
@@ -27,9 +31,10 @@ router.get('/status/:userId', authMiddleware, async (req, res) => {
 
     const request = await Request.findOne({
       $or: [
-        { from_user: currentUserId, to_user: targetUserId, status: 'pending' },
-        { from_user: targetUserId, to_user: currentUserId, status: 'pending' }
-      ]
+        { from_user: currentUserId, to_user: targetUserId },
+        { from_user: targetUserId, to_user: currentUserId }
+      ],
+      status: awaitingResponse,
     });
 
     if (request) {
@@ -52,10 +57,10 @@ router.get('/incoming', authMiddleware, async (req, res) => {
   try {
     const requests = await Request.find({
       to_user: req.user.id,
-      status: 'pending'
+      status: awaitingResponse,
     })
     .populate('from_user', 'name username profile_picture')
-    .sort({ createdAt: -1 });
+    .sort({ updatedAt: -1 });
 
     res.json(requests);
   } catch (error) {
@@ -67,12 +72,14 @@ router.get('/incoming', authMiddleware, async (req, res) => {
 // Send a friend request
 router.post('/send', authMiddleware, async (req, res) => {
   try {
-    const { to_user } = req.body;
+    if (!validId(req.body?.to_user)) return res.status(400).json({ message: 'Invalid user ID' });
+    const to_user = req.body.to_user.toLowerCase();
     const currentUserId = req.user.id;
 
     if (to_user === currentUserId) {
       return res.status(400).json({ message: "Cannot send request to yourself" });
     }
+    if (!await User.exists({ _id: to_user })) return res.status(404).json({ message: 'User not found' });
 
     const existingConversation = await Conversation.findOne({
       participants: { $all: [currentUserId, to_user] }
@@ -83,22 +90,21 @@ router.post('/send', authMiddleware, async (req, res) => {
 
     const existingRequest = await Request.findOne({
       $or: [
-        { from_user: currentUserId, to_user: to_user, status: 'pending' },
-        { from_user: to_user, to_user: currentUserId, status: 'pending' },
-        { from_user: currentUserId, to_user: to_user, status: 'accepted' },
-        { from_user: to_user, to_user: currentUserId, status: 'accepted' }
-      ]
+        { from_user: currentUserId, to_user },
+        { from_user: to_user, to_user: currentUserId }
+      ],
+      status: { $in: ['pending', 'accepting', 'accepted'] },
     });
 
     if (existingRequest) {
       return res.status(400).json({ message: "Request already exists or accepted" });
     }
 
-    const newRequest = await Request.create({
-      from_user: currentUserId,
-      to_user: to_user,
-      status: 'pending'
-    });
+    const newRequest = await Request.findOneAndUpdate(
+      { from_user: currentUserId, to_user, status: 'rejected' },
+      { $set: { status: 'pending', active_pair_key: [currentUserId, to_user].sort().join(':') } },
+      { upsert: true, returnDocument: 'after' }
+    );
 
     await newRequest.populate('from_user', 'name username profile_picture');
 
@@ -119,25 +125,32 @@ router.put('/:id/accept', authMiddleware, async (req, res) => {
   try {
     const requestId = req.params.id;
     const currentUserId = req.user.id;
+    if (!validId(requestId)) return res.status(400).json({ message: 'Invalid request ID' });
 
-    const request = await Request.findOne({ _id: requestId, to_user: currentUserId, status: 'pending' });
-    
+    // Claim the response before creating the conversation. If interrupted,
+    // accepting again resumes the same operation against the unique user pair.
+    const request = await Request.findOneAndUpdate(
+      { _id: requestId, to_user: currentUserId, status: awaitingResponse },
+      { $set: { status: 'accepting' } },
+      { returnDocument: 'after' }
+    ) || await Request.findOne({ _id: requestId, to_user: currentUserId, status: 'accepted' });
+
     if (!request) {
       return res.status(404).json({ message: "Request not found or not pending" });
     }
 
-    request.status = 'accepted';
-    await request.save();
+    const { conversation } = await Conversation.findOrCreateDirect(request.from_user, request.to_user);
+    const accepted = await Request.findOneAndUpdate(
+      { _id: requestId, status: 'accepting' }, { $set: { status: 'accepted' } }, { returnDocument: 'after' }
+    ).populate('from_user to_user', 'name username profile_picture');
 
-    const newConversation = await Conversation.create({
-      participants: [request.from_user, request.to_user]
-    });
+    if (accepted) {
+      const io = req.app.get('io');
+      emitToUsers(io, [request.from_user], 'request_accepted', { request: accepted, conversation });
+      emitToUsers(io, [request.to_user], 'conversationUpdated', { id: conversation.id });
+    }
 
-    await request.populate('from_user to_user', 'name username profile_picture');
-
-    emitToUsers(req.app.get('io'), [request.from_user._id], 'request_accepted', { request, conversation: newConversation });
-
-    res.json({ message: "Request accepted", conversationId: newConversation._id });
+    res.json({ message: "Request accepted", conversationId: conversation._id });
   } catch (error) {
     console.error("Accept request error:", error);
     res.status(500).json({ message: "Server error" });
@@ -149,17 +162,19 @@ router.put('/:id/reject', authMiddleware, async (req, res) => {
   try {
     const requestId = req.params.id;
     const currentUserId = req.user.id;
+    if (!validId(requestId)) return res.status(400).json({ message: 'Invalid request ID' });
 
-    const request = await Request.findOne({ _id: requestId, to_user: currentUserId, status: 'pending' });
-    
+    const request = await Request.findOneAndUpdate(
+      { _id: requestId, to_user: currentUserId, status: 'pending' },
+      { $set: { status: 'rejected' }, $unset: { active_pair_key: '' } },
+      { returnDocument: 'after' }
+    );
+
     if (!request) {
       return res.status(404).json({ message: "Request not found or not pending" });
     }
 
-    request.status = 'rejected';
-    await request.save();
-    
-    emitToUsers(req.app.get('io'), [request.from_user], 'request_rejected', { requestId });
+    emitToUsers(req.app.get('io'), [request.from_user, request.to_user], 'request_rejected', { requestId });
 
     res.json({ message: "Request rejected" });
   } catch (error) {

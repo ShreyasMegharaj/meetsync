@@ -48,6 +48,9 @@ router.post('/', authMiddleware, async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(conversation_id)) {
       return res.status(400).json({ message: 'Invalid conversation ID' });
     }
+    if (note !== undefined && typeof note !== 'string') {
+      return res.status(400).json({ message: 'Appointment note must be text' });
+    }
 
     const conversation = await Conversation.findById(conversation_id);
     if (!conversation) {
@@ -113,82 +116,40 @@ router.post('/', authMiddleware, async (req, res) => {
 });
 
 
-// --------------------------------------------------
-// PUT /api/appointments/:id/accept
-// --------------------------------------------------
-router.put('/:id/accept', authMiddleware, async (req, res) => {
-  try {
-    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
-      return res.status(400).json({ message: 'Invalid appointment ID' });
+function respondToAppointment(status) {
+  return async (req, res) => {
+    try {
+      const { id } = req.params;
+      if (!mongoose.Types.ObjectId.isValid(id)) {
+        return res.status(400).json({ message: 'Invalid appointment ID' });
+      }
+
+      const appointment = await Appointment.findOneAndUpdate(
+        { _id: id, client_id: req.user.id, status: 'pending' },
+        { $set: { status } },
+        { returnDocument: 'after' }
+      );
+
+      if (!appointment) {
+        const current = await Appointment.findById(id);
+        if (!current) return res.status(404).json({ message: 'Appointment not found' });
+        if (!current.client_id.equals(req.user.id)) {
+          return res.status(403).json({ message: 'Only the recipient can respond to this appointment' });
+        }
+        return res.status(409).json({ message: `Appointment already ${current.status}` });
+      }
+
+      emitToUsers(req.app.get('io'), [appointment.host_id, appointment.client_id], 'appointmentUpdated', appointment);
+      res.json({ message: `Appointment ${status}`, appointment });
+    } catch (error) {
+      console.error('Appointment response error:', error);
+      res.status(500).json({ message: 'Server error' });
     }
+  };
+}
 
-    const appointment = await Appointment.findById(req.params.id);
-    if (!appointment) {
-      return res.status(404).json({ message: 'Appointment not found' });
-    }
-
-    if (appointment.client_id.toString() !== req.user.id) {
-      return res.status(403).json({ message: 'Only recipient can accept this appointment' });
-    }
-
-    if (appointment.status !== 'pending') {
-      return res.status(400).json({ message: `Appointment already ${appointment.status}` });
-    }
-
-    appointment.status = 'accepted';
-    await appointment.save();
-
-    emitToUsers(req.app.get('io'), [appointment.host_id, appointment.client_id], 'appointmentUpdated', appointment);
-
-    res.status(200).json({
-      message: 'Appointment accepted',
-      appointment
-    });
-
-  } catch (error) {
-    console.error('Accept appointment error:', error);
-    res.status(500).json({ message: 'Server error' });
-  }
-});
-
-
-// --------------------------------------------------
-// PUT /api/appointments/:id/reject
-// --------------------------------------------------
-router.put('/:id/reject', authMiddleware, async (req, res) => {
-  try {
-    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
-      return res.status(400).json({ message: 'Invalid appointment ID' });
-    }
-
-    const appointment = await Appointment.findById(req.params.id);
-    if (!appointment) {
-      return res.status(404).json({ message: 'Appointment not found' });
-    }
-
-    if (appointment.client_id.toString() !== req.user.id) {
-      return res.status(403).json({ message: 'Only recipient can reject this appointment' });
-    }
-
-    if (appointment.status !== 'pending') {
-      return res.status(400).json({ message: `Appointment already ${appointment.status}` });
-    }
-
-    appointment.status = 'rejected';
-    await appointment.save();
-
-    emitToUsers(req.app.get('io'), [appointment.host_id, appointment.client_id], 'appointmentUpdated', appointment);
-
-    res.status(200).json({
-      message: 'Appointment rejected',
-      appointment
-    });
-
-  } catch (error) {
-    console.error('Reject appointment error:', error);
-    res.status(500).json({ message: 'Server error' });
-  }
-});
+router.put('/:id/accept', authMiddleware, respondToAppointment('accepted'));
+router.put('/:id/reject', authMiddleware, respondToAppointment('rejected'));
 
 
 

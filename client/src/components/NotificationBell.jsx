@@ -58,17 +58,11 @@ export default function NotificationBell() {
   useEffect(() => {
     fetchData();
 
-    const handleNewRequest = () => fetchData();
-    const handleRequestAccepted = () => fetchData();
-
-    socket.on("new_request", handleNewRequest);
-    socket.on("request_accepted", handleRequestAccepted);
-    socket.on("connect", fetchData);
+    const refreshEvents = ["connect", "new_request", "request_accepted", "request_rejected", "conversationUpdated"];
+    for (const event of refreshEvents) socket.on(event, fetchData);
 
     return () => {
-      socket.off("new_request", handleNewRequest);
-      socket.off("request_accepted", handleRequestAccepted);
-      socket.off("connect", fetchData);
+      for (const event of refreshEvents) socket.off(event, fetchData);
     };
   }, [currentUserId, fetchData]);
 

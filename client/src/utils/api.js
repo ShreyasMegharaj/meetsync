@@ -24,7 +24,10 @@ api.interceptors.response.use(
     const url = error.config?.url || "";
     const isAuthRoute = url.includes("/auth/login") || url.includes("/auth/register");
     // Only redirect on explicit 401 (Unauthorized), not on network/timeout errors
-    if (error.response && error.response.status === 401 && !isAuthRoute) {
+    const currentToken = localStorage.getItem("token");
+    const requestAuthorization = error.config?.headers?.get?.("Authorization");
+    if (error.response?.status === 401 && !isAuthRoute &&
+        currentToken && requestAuthorization === `Bearer ${currentToken}`) {
       localStorage.removeItem("token");
       localStorage.removeItem("user");
       window.location.href = "/";

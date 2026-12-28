@@ -2,9 +2,11 @@ import React, { useState, useEffect } from "react";
 import { motion, AnimatePresence, useMotionValue, useSpring } from "framer-motion";
 import { Link, useNavigate } from "react-router-dom";
 import api from "../utils/api";
+import socket from "../utils/socket";
 import { useAuth } from "../context/AuthContext";
 import NotificationBell from "../components/NotificationBell";
 import ThemeToggle from "../components/ThemeToggle";
+import CurrentUserStatus from "../components/PresenceStatus";
 
 /* ─── helpers ─── */
 const rand = (a, b) => Math.random() * (b - a) + a;
@@ -298,18 +300,34 @@ export default function AppointmentsPage() {
   const [activeTab, setActiveTab] = useState("upcoming");
 
   useEffect(() => {
+    let controller;
     const fetchAppointments = async () => {
+      controller?.abort();
+      controller = new AbortController();
+      const { signal } = controller;
       try {
-        const res = await api.get("/appointments");
+        const res = await api.get("/appointments", { signal });
         const data = Array.isArray(res.data) ? res.data : (res.data?.appointments || []);
-        setAppointments(data);
+        if (!signal.aborted) setAppointments(data);
       } catch (err) {
-        console.error("Fetch appointments error:", err);
+        if (!signal.aborted) console.error("Fetch appointments error:", err);
       } finally {
-        setLoading(false);
+        if (!signal.aborted) setLoading(false);
       }
     };
+    const onAppointmentMessage = (message) => {
+      if (message.message_type === "appointment") fetchAppointments();
+    };
     fetchAppointments();
+    socket.on("appointmentUpdated", fetchAppointments);
+    socket.on("connect", fetchAppointments);
+    socket.on("receiveMessage", onAppointmentMessage);
+    return () => {
+      controller?.abort();
+      socket.off("appointmentUpdated", fetchAppointments);
+      socket.off("connect", fetchAppointments);
+      socket.off("receiveMessage", onAppointmentMessage);
+    };
   }, []);
 
   /* Helper: safely get the scheduled date from an appointment */
@@ -324,10 +342,7 @@ export default function AppointmentsPage() {
 
   const upcoming = appointments.filter(a => {
     const d = getScheduledDate(a);
-    // Pending appointments always show as upcoming (not yet confirmed)
-    if (a.status === "pending") return true;
-    // Accepted appointments show as upcoming only if date is in the future
-    return a.status === "accepted" && d && d >= now;
+    return ["pending", "accepted"].includes(a.status) && d && d >= now;
   });
 
   const pending = appointments.filter(a => a.status === "pending");
@@ -335,7 +350,7 @@ export default function AppointmentsPage() {
   const past = appointments.filter(a => {
     const d = getScheduledDate(a);
     if (a.status === "rejected" || a.status === "cancelled") return true;
-    return a.status === "accepted" && d && d < now;
+    return ["pending", "accepted"].includes(a.status) && d && d < now;
   });
 
   const tabs = [
@@ -384,10 +399,7 @@ export default function AppointmentsPage() {
             <div className="flex items-center gap-3">
               <div className="hidden sm:block text-right">
                 <p className="text-sm font-medium text-white/60">{username}</p>
-                <div className="flex items-center justify-end gap-1.5 mt-0.5">
-                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]" />
-                  <p className="text-[11px] text-white/20">Online</p>
-                </div>
+                <CurrentUserStatus />
               </div>
               <div className="relative flex h-10 w-10 items-center justify-center rounded-full bg-gradient-to-br from-violet-500/30 to-blue-500/30 border border-white/10 text-sm font-bold text-white/80 overflow-hidden">
                 {user?.profile_picture ? (

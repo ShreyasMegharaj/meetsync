@@ -2,9 +2,11 @@ import React, { useState, useEffect, useRef } from "react";
 import { motion, AnimatePresence, useMotionValue, useSpring } from "framer-motion";
 import { Link, useNavigate } from "react-router-dom";
 import api from "../utils/api";
+import socket from "../utils/socket";
 import { useAuth } from "../context/AuthContext";
 import NotificationBell from "../components/NotificationBell";
 import ThemeToggle from "../components/ThemeToggle";
+import CurrentUserStatus from "../components/PresenceStatus";
 
 /* ─── helpers ─── */
 const rand = (a, b) => Math.random() * (b - a) + a;
@@ -454,59 +456,74 @@ export default function DashboardPage() {
 
   // Fetch Dashboard Data
   useEffect(() => {
+    let controller;
     const fetchData = async () => {
-      const token = localStorage.getItem("token");
-      if (!token) return;
+      if (!localStorage.getItem("token")) return;
+      controller?.abort();
+      controller = new AbortController();
+      const { signal } = controller;
 
-      try {
-        const [convRes, apptRes] = await Promise.all([
-          api.get('/conversations'),
-          api.get('/appointments').catch(() => ({ data: [] }))
-        ]);
-
+      const [conversationsResult, appointmentsResult] = await Promise.allSettled([
+        api.get('/conversations', { signal }),
+        api.get('/appointments', { signal })
+      ]);
+      if (signal.aborted) return;
+      if (conversationsResult.status === 'fulfilled') {
+        const convRes = conversationsResult.value;
         setConversations(Array.isArray(convRes.data) ? convRes.data : []);
-        
-        // Ensure appointments API has been returning properly
-        if (Array.isArray(apptRes.data)) {
-          const accepted = apptRes.data.filter(a => a.status === 'accepted' || a.status === 'pending');
-          // Sort nearest date first using correct field name
-          accepted.sort((a, b) => new Date(a.scheduled_for || a.date) - new Date(b.scheduled_for || b.date));
-          setAppointments(accepted);
-        } else {
-          setAppointments([]);
-        }
-      } catch (err) {
-        console.error("Dashboard fetch error:", err);
+      }
+      if (appointmentsResult.status === 'fulfilled') {
+        const apptRes = appointmentsResult.value;
+        const now = Date.now();
+        const upcoming = (Array.isArray(apptRes.data) ? apptRes.data : []).filter(a =>
+          ['accepted', 'pending'].includes(a.status) && Date.parse(a.scheduled_for || a.date) >= now
+        );
+        upcoming.sort((a, b) => Date.parse(a.scheduled_for || a.date) - Date.parse(b.scheduled_for || b.date));
+        setAppointments(upcoming);
       }
     };
+    const onAppointmentMessage = (message) => {
+      if (message.message_type === "appointment") fetchData();
+    };
+    const refreshEvents = ["connect", "conversationUpdated", "request_accepted", "appointmentUpdated"];
     fetchData();
+    for (const event of refreshEvents) socket.on(event, fetchData);
+    socket.on("receiveMessage", onAppointmentMessage);
+    return () => {
+      controller?.abort();
+      for (const event of refreshEvents) socket.off(event, fetchData);
+      socket.off("receiveMessage", onAppointmentMessage);
+    };
   }, []);
 
   // Handle Search Modal Debounce
   useEffect(() => {
-    const delayDebounceFn = setTimeout(async () => {
-      if (searchQuery.trim().length >= 1) {
-        setIsSearching(true);
-        try {
-          const res = await api.get(`/users/search?q=${searchQuery}`);
-          // Filter out self
-          if (Array.isArray(res.data)) {
-            setSearchResults(res.data.filter(u => u.username !== user?.username));
-          } else {
-            setSearchResults([]);
-          }
-        } catch (err) {
-          console.error(err);
-        } finally {
-          setIsSearching(false);
-        }
-      } else {
-        setSearchResults([]);
+    const q = searchQuery.trim();
+    if (!activeModal || !q) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timer = setTimeout(async () => {
+      try {
+        const res = await api.get("/users/search", { params: { q }, signal });
+        if (!signal.aborted) setSearchResults(Array.isArray(res.data) ? res.data : []);
+      } catch (err) {
+        if (!signal.aborted) console.error("User search error:", err);
+      } finally {
+        if (!signal.aborted) setIsSearching(false);
       }
-    }, 400);
+    }, 300);
 
-    return () => clearTimeout(delayDebounceFn);
-  }, [searchQuery, user]);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [activeModal, searchQuery]);
+
+  const updateSearchQuery = (query) => {
+    setSearchQuery(query);
+    setSearchResults([]);
+    setIsSearching(Boolean(query.trim()));
+  };
 
   const logout = () => {
     authLogout();
@@ -552,10 +569,7 @@ export default function DashboardPage() {
             <div className="flex items-center gap-3">
               <div className="hidden sm:block text-right">
                 <p className="text-sm font-medium text-white/60">{username}</p>
-                <div className="flex items-center justify-end gap-1.5 mt-0.5">
-                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]" />
-                  <p className="text-[11px] text-white/20">Online</p>
-                </div>
+                <CurrentUserStatus />
               </div>
               <div className="relative flex h-10 w-10 items-center justify-center rounded-full bg-gradient-to-br from-violet-500/30 to-blue-500/30 border border-white/10 text-sm font-bold text-white/80 overflow-hidden">
                 {user?.profile_picture ? (
@@ -589,7 +603,7 @@ export default function DashboardPage() {
             <div>
               <LiveClockWidget delay={0.3} />
             </div>
-            <div onClick={() => { setActiveModal('search'); setSearchQuery(''); }}>
+            <div onClick={() => { setActiveModal('search'); updateSearchQuery(''); }}>
               <QuickActionCard icon={icons.search} title="Find Users" description="Search and connect with people across the platform to expand your network." gradient="linear-gradient(135deg, rgba(59,130,246,0.2), rgba(6,182,212,0.15))" delay={0.4} />
             </div>
           </div>
@@ -653,7 +667,8 @@ export default function DashboardPage() {
           type="text"
           placeholder="Search by username or name..."
           value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
+          onChange={(e) => updateSearchQuery(e.target.value)}
+          maxLength={50}
           className="w-full bg-black/40 border border-white/10 rounded-xl px-4 py-3 text-white placeholder-white/30 focus:outline-none focus:border-violet-500/50 mb-4 transition-colors"
           autoFocus
         />

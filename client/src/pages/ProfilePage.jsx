@@ -7,6 +7,9 @@ import { useAuth } from "../context/AuthContext";
 import { useTheme } from "../context/ThemeContext";
 import NotificationBell from "../components/NotificationBell";
 import ThemeToggle from "../components/ThemeToggle";
+import CurrentUserStatus, { PresenceDot } from "../components/PresenceStatus";
+import { usePresence, useSocketOnline } from "../hooks/usePresence";
+import socket from "../utils/socket";
 
 /* ─── helpers ─── */
 const rand = (a, b) => Math.random() * (b - a) + a;
@@ -267,7 +270,7 @@ const ErrorCard = ({ message, onGoBack }) => (
 export default function ProfilePage() {
   const { username } = useParams();
   const navigate = useNavigate();
-  const { updateUser } = useAuth();
+  const { user, updateUser } = useAuth();
   const { theme } = useTheme();
   const isLightTheme = theme === 'light';
 
@@ -275,11 +278,10 @@ export default function ProfilePage() {
   const [profileData, setProfileData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
-  const [isOwnProfile, setIsOwnProfile] = useState(false);
   const [chatLoading, setChatLoading] = useState(false);
 
   /* Connection state */
-  const [connectionStatus, setConnectionStatus] = useState("none");
+  const [connectionStatus, setConnectionStatus] = useState(null);
   const [connectionLoading, setConnectionLoading] = useState(false);
   const [requestId, setRequestId] = useState(null);
 
@@ -296,6 +298,11 @@ export default function ProfilePage() {
   const [linkCopied, setLinkCopied] = useState(false);
 
   const fileInputRef = useRef(null);
+  const ownOnline = useSocketOnline();
+  const profileId = profileData && profileData.username === username?.toLowerCase() ? profileData._id || profileData.id : null;
+  const currentUserId = user?.id || user?._id;
+  const isOwnProfile = Boolean(profileId && profileId === currentUserId);
+  const profileOnline = usePresence(isOwnProfile ? null : profileId);
 
   /* ─── Get current logged-in user from localStorage ─── */
   const getCurrentUser = () => {
@@ -310,65 +317,71 @@ export default function ProfilePage() {
 
   /* ─── Fetch profile data ─── */
   useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
     const fetchProfile = async () => {
       setLoading(true);
       setError(null);
       setIsEditing(false);
       setEditSuccess(false);
-
+      setConnectionStatus(null);
+      setRequestId(null);
       try {
-        const res = await api.get(`/users/${username}`);
+        const res = await api.get(`/users/${username}`, { signal });
+        if (signal.aborted) return;
 
         const data = res.data?.user || res.data;
         setProfileData(data);
 
-        /* Determine if viewing own profile */
-        const currentUser = getCurrentUser();
-        const ownProfile =
-          currentUser &&
-          (currentUser.username === username ||
-            currentUser.name === username ||
-            currentUser._id === data._id ||
-            currentUser.id === data.id);
-        setIsOwnProfile(ownProfile);
-
-        if (ownProfile) {
+        if (currentUserId && currentUserId === (data._id || data.id)) {
           setEditBio(data.bio || "");
           setEditProfilePic(data.profile_picture || data.avatar || "");
-        } else if (currentUser) {
-          try {
-            const statusRes = await api.get(`/requests/status/${data._id || data.id}`);
-            setConnectionStatus(statusRes.data.status);
-            setRequestId(statusRes.data.requestId);
-          } catch (_err) {
-            // handled by api interceptor
-          }
         }
       } catch (err) {
+        if (signal.aborted) return;
         if (err.response?.status === 404) {
           setError("User not found");
         } else {
           setError(err.response?.data?.message || "Something went wrong");
         }
       } finally {
-        setLoading(false);
+        if (!signal.aborted) setLoading(false);
       }
     };
 
     if (username) fetchProfile();
-  }, [username]);
+    return () => controller.abort();
+  }, [username, currentUserId]);
 
-  /* ─── Fetch incoming requests (own profile) ─── */
   useEffect(() => {
-    if (!isOwnProfile) return;
-    const fetchRequests = async () => {
+    if (!profileId || !currentUserId) return;
+    let controller;
+    const refresh = async () => {
+      controller?.abort();
+      controller = new AbortController();
+      const { signal } = controller;
       try {
-        const res = await api.get('/requests/incoming');
-        setIncomingRequests(res.data || []);
-      } catch (_) {}
+        const path = isOwnProfile ? '/requests/incoming' : `/requests/status/${profileId}`;
+        const { data } = await api.get(path, { signal });
+        if (signal.aborted) return;
+        if (isOwnProfile) {
+          setIncomingRequests(data);
+        } else {
+          setConnectionStatus(data.status);
+          setRequestId(data.requestId ?? null);
+        }
+      } catch (err) {
+        if (!signal.aborted) console.error("Connection status error:", err);
+      }
     };
-    fetchRequests();
-  }, [isOwnProfile]);
+    const events = ["connect", "new_request", "request_accepted", "request_rejected", "conversationUpdated"];
+    refresh();
+    for (const event of events) socket.on(event, refresh);
+    return () => {
+      controller?.abort();
+      for (const event of events) socket.off(event, refresh);
+    };
+  }, [profileId, currentUserId, isOwnProfile]);
 
   /* ─── Handle accept/reject from profile page ─── */
   const handleProfileRequestAction = async (reqId, action) => {
@@ -522,13 +535,7 @@ export default function ProfilePage() {
             <div className="flex items-center gap-3">
               <div className="hidden sm:block text-right">
                 <p className="text-sm font-medium text-white/60">{currentUserName}</p>
-                <div className="flex items-center justify-end gap-1.5 mt-0.5">
-                  <motion.div className="h-1.5 w-1.5 rounded-full"
-                    style={{ background: "rgba(52,211,153,0.8)", boxShadow: "0 0 6px rgba(52,211,153,0.4)" }}
-                    animate={{ opacity: [0.6, 1, 0.6] }}
-                    transition={{ duration: 0.2,  }} />
-                  <p className="text-[11px] text-white/20">Online</p>
-                </div>
+                <CurrentUserStatus />
               </div>
               <motion.div className="relative flex h-10 w-10 items-center justify-center rounded-full text-sm font-bold text-white/80 overflow-hidden"
                 style={{ background: "linear-gradient(135deg, rgba(139,92,246,0.35), rgba(59,130,246,0.3))", border: "1px solid rgba(var(--theme-white),0.12)", boxShadow: "0 4px 15px rgba(var(--theme-black),0.3)" }}
@@ -615,11 +622,8 @@ export default function ProfilePage() {
                       transition={{ duration: 0.2,  repeatDelay: 5, ease: "easeInOut" }} />
                   </motion.div>
 
-                  {/* Online indicator */}
-                  <motion.div className="absolute bottom-1 right-1 h-4 w-4 rounded-full"
-                    style={{ background: "rgba(52,211,153,0.9)", border: "3px solid rgba(10,6,24,0.8)", boxShadow: "0 0 10px rgba(52,211,153,0.4)" }}
-                    animate={{ scale: [1, 1.2, 1], opacity: [0.8, 1, 0.8] }}
-                    transition={{ duration: 0.2,  }} />
+                  <PresenceDot online={isOwnProfile ? ownOnline : profileOnline}
+                    className="absolute bottom-1 right-1 h-4 w-4 border-[3px] border-[var(--theme-bg-main)]" />
 
                   {/* Camera overlay for editing */}
                   {isEditing && (

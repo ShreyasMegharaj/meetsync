@@ -34,22 +34,37 @@ export const AuthProvider = ({ children }) => {
   }, [userId]);
 
   useEffect(() => {
-    const storedToken = localStorage.getItem("token");
-    const storedUser = localStorage.getItem("user");
-
-    if (storedToken && storedUser) {
+    const syncSession = () => {
+      const storedToken = localStorage.getItem("token");
+      const storedUser = localStorage.getItem("user");
       try {
-        setToken(storedToken);
-        setUser(JSON.parse(storedUser));
-        socket.connect();
-      } catch (e) {
-        // Corrupted storage — clear it and force re-login
+        const parsedUser = storedToken && storedUser ? JSON.parse(storedUser) : null;
+        setToken(parsedUser ? storedToken : null);
+        setUser(parsedUser);
+      } catch {
         localStorage.removeItem("token");
         localStorage.removeItem("user");
+        setToken(null);
+        setUser(null);
       }
-    }
+      setUnreadConversations({});
+    };
+    const onStorage = (event) => {
+      if (event.storageArea === localStorage && (event.key === "token" || event.key === null)) {
+        syncSession();
+      }
+    };
+    syncSession();
     setLoading(false);
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
   }, []);
+
+  useEffect(() => {
+    if (!token) return;
+    socket.connect();
+    return () => socket.disconnect();
+  }, [token]);
 
   const login = async (email, password) => {
     const res = await api.post("/auth/login", { email, password });
@@ -61,8 +76,6 @@ export const AuthProvider = ({ children }) => {
 
     setToken(newToken);
     setUser(newUser);
-
-    socket.connect();
 
     return newUser;
   };

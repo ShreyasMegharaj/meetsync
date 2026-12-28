@@ -4,6 +4,8 @@ import { Link, useParams, useNavigate } from "react-router-dom";
 import api from "../utils/api";
 import NotificationBell from "../components/NotificationBell";
 import ThemeToggle from "../components/ThemeToggle";
+import { PresenceStatus } from "../components/PresenceStatus";
+import { usePresence } from "../hooks/usePresence";
 import { useTheme } from "../context/ThemeContext";
 import { useAuth } from "../context/AuthContext";
 import socket from "../utils/socket";
@@ -565,6 +567,7 @@ export default function MessagesPage() {
   const shouldScroll = useRef(true);
 
   const activeConversation = conversations.find((c) => c.id === activeConvo);
+  const participantOnline = usePresence(activeConversation?.otherUserId);
   const currentMessages = localMessages[activeConvo] || EMPTY_MESSAGES;
 
   const filteredConversations = conversations.filter((c) =>
@@ -604,6 +607,7 @@ export default function MessagesPage() {
         const activity = new Date(convo.last_message_at);
         return {
           id: convo._id,
+          otherUserId: convo.otherUser?._id,
           name,
           avatar: convo.otherUser?.profile_picture ? (
             <img src={convo.otherUser.profile_picture} alt={name} className="w-full h-full object-cover rounded-full" onError={(event) => { event.target.style.display = 'none'; }} />
@@ -624,15 +628,21 @@ export default function MessagesPage() {
   }, []);
 
   useEffect(() => {
-    const controller = new AbortController();
-    const refresh = () => loadConversations(controller.signal);
+    let controller;
+    const refresh = () => {
+      controller?.abort();
+      controller = new AbortController();
+      loadConversations(controller.signal);
+    };
     refresh();
     socket.on('connect', refresh);
     socket.on('request_accepted', refresh);
+    socket.on('conversationUpdated', refresh);
     return () => {
       controller.abort();
       socket.off('connect', refresh);
       socket.off('request_accepted', refresh);
+      socket.off('conversationUpdated', refresh);
     };
   }, [loadConversations]);
 
@@ -1021,9 +1031,10 @@ export default function MessagesPage() {
                       style={{ background: "linear-gradient(135deg, rgba(139,92,246,0.35), rgba(59,130,246,0.3))", border: "1px solid rgba(var(--theme-white),0.1)" }}>
                       {activeConversation.avatar}
                     </div>
-                              </div>
+                  </div>
                   <div className="block">
                     <p className="text-sm font-semibold text-white/80 truncate max-w-[120px] sm:max-w-none">{activeConversation.name}</p>
+                    {activeConversation.otherUserId && <PresenceStatus online={participantOnline} />}
                   </div>
                 </div>
                 <div className="flex items-center gap-2">

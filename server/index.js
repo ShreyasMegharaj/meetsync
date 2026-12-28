@@ -19,7 +19,9 @@ const http = require('http');
 const { Server } = require('socket.io');
 const jwt = require('jsonwebtoken');
 const Message = require('./models/messages');
-const { userRoom } = require('./utils/socketRooms');
+const Conversation = require('./models/conversation');
+const Request = require('./models/Request');
+const registerPresence = require('./utils/presence');
 
 const startReminderJob = require('./scheduler/reminder');
 
@@ -76,7 +78,7 @@ io.use((socket, next) => {
   }
 });
 
-io.on('connection', (socket) => socket.join(userRoom(socket.data.userId)));
+io.on('connection', (socket) => registerPresence(io, socket));
 
 app.use(cors(corsOptions));
 app.use(express.json({ limit: "50mb" }));
@@ -108,7 +110,7 @@ app.use((err, req, res, next) => {
 mongoose
   .connect(process.env.MONGO_URI)
   .then(async () => {
-    await Message.init();
+    await Promise.all([Message.init(), Conversation.init(), Request.init()]);
     console.log('✅ MongoDB Connected');
     startReminderJob();
     const PORT = process.env.PORT || 5000;
