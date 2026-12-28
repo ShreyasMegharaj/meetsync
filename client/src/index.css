@@ -1,5 +1,3 @@
-@import url('https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,400;0,500;0,600;0,700;0,800;0,900;1,400;1,700&family=Outfit:wght@300;400;500;600;700;800;900&display=swap');
-
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
@@ -8,6 +6,7 @@
    THEME VARIABLES
    ═══════════════════════════════════════════════════════════════ */
 :root {
+  font-family: 'Inter Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --theme-white: 255, 255, 255;
   --theme-black: 0, 0, 0;
   --theme-bg-main: #030108;
@@ -34,16 +33,14 @@ body {
    ═══════════════════════════════════════════════════════════════ */
 
 html[data-theme='light'] {
-  font-family: 'Outfit', system-ui, sans-serif;
   font-weight: 500;
 }
 
-/* All headings + large text → Playfair bold serif */
+/* Heading weights and spacing */
 html[data-theme='light'] h1,
 html[data-theme='light'] h2,
 html[data-theme='light'] h3,
 html[data-theme='light'] h4 {
-  font-family: 'Playfair Display', Georgia, serif !important;
   font-weight: 800 !important;
   letter-spacing: -0.01em !important;
 }
@@ -54,39 +51,32 @@ html[data-theme='light'] .text-2xl,
 html[data-theme='light'] .text-3xl,
 html[data-theme='light'] .text-4xl,
 html[data-theme='light'] .text-5xl {
-  font-family: 'Playfair Display', Georgia, serif !important;
   font-weight: 700 !important;
   letter-spacing: -0.01em !important;
 }
 
-/* Body text + buttons → Outfit bold */
+/* Body and button text sizes */
 html[data-theme='light'] .text-sm {
-  font-family: 'Outfit', system-ui, sans-serif !important;
   font-weight: 600 !important;
   font-size: 0.9rem !important;
 }
 html[data-theme='light'] .text-xs {
-  font-family: 'Outfit', system-ui, sans-serif !important;
   font-weight: 600 !important;
   font-size: 0.8rem !important;
 }
 html[data-theme='light'] .text-\[11px\] {
-  font-family: 'Outfit', system-ui, sans-serif !important;
   font-weight: 600 !important;
   font-size: 12px !important;
 }
 html[data-theme='light'] .text-\[12px\] {
-  font-family: 'Outfit', system-ui, sans-serif !important;
   font-weight: 600 !important;
   font-size: 13px !important;
 }
 html[data-theme='light'] .text-\[13px\] {
-  font-family: 'Outfit', system-ui, sans-serif !important;
   font-weight: 600 !important;
   font-size: 14px !important;
 }
 html[data-theme='light'] .text-\[15px\] {
-  font-family: 'Outfit', system-ui, sans-serif !important;
   font-weight: 700 !important;
   font-size: 16px !important;
 }
@@ -276,7 +266,6 @@ html[data-theme='light'] input[type="time"],
 html[data-theme='light'] select {
   color-scheme: light !important;
   color: #5c3310 !important;
-  font-family: 'Outfit', system-ui, sans-serif !important;
   font-weight: 600 !important;
 }
 
@@ -287,7 +276,6 @@ html[data-theme='light'] select[style*="rgba(var(--theme-white)"] {
   background: rgba(255,252,246,0.60) !important;
   border-color: rgba(180,120,60,0.18) !important;
   color: #3d2208 !important;
-  font-family: 'Outfit', system-ui, sans-serif !important;
   font-weight: 600 !important;
   box-shadow: inset 0 1px 0 rgba(255,255,255,0.7), 0 2px 8px rgba(140,80,20,0.06) !important;
 }
@@ -295,7 +283,6 @@ html[data-theme='light'] select[style*="rgba(var(--theme-white)"] {
 /* Message input */
 html[data-theme='light'] input.bg-transparent {
   color: #3d2208 !important;
-  font-family: 'Outfit', system-ui, sans-serif !important;
   font-weight: 600 !important;
 }
 html[data-theme='light'] input.bg-transparent::placeholder {
